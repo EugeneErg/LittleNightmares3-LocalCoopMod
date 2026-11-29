@@ -1,4 +1,4 @@
--- LN3Couch v9.15.13 — игра вдвоём на одном ПК для Little Nightmares III
+-- LN3Couch v9.50.0 — игра вдвоём на одном ПК для Little Nightmares III
 -- F9 — меню кооператива (всё включается и настраивается там)
 local UEHelpers = require("UEHelpers")
 
@@ -406,14 +406,29 @@ local function gms() return UEHelpers.GetGameMapsSettings() end
 -- split_layout = "top_bottom" или "left_right".
 -- v9.15.4: вид разделения из меню. nil — сам (как стоят герои);
 -- true — слева/справа (вертикальная черта), false — сверху/снизу.
+-- v9.34.0: ОДИН ИЛИ ДВА МОНИТОРА. Помощник LN3Screens каждые 2 с пишет отметку времени;
+-- пока он работает, половины всегда сверху и снизу (по монитору на игрока). Без него
+-- один монитор — как выбрано в меню («Разделение», split_sides).
+S.twoMonTick = function()
+  if S.frames % 60 ~= 7 then return end
+  local on = false
+  local f = io.open("ue4ss/Mods/LN3Couch/two_monitors.txt", "r")
+  if f then local t = tonumber(f:read("*l") or ""); f:close(); on = t ~= nil and math.abs(os.time() - t) <= 10 end
+  if on == (S.twoMon or false) then return end
+  S.twoMon = on
+  trail(on and "экран: работает помощник двух мониторов — половины сверху и снизу"
+    or "экран: один монитор — деление как в настройках (" .. tostring(CFG.split_sides) .. ")")
+  if S.coop and S.split and S.relayout then pcall(S.relayout) end
+end
+S.sidesMode = function() return S.twoMon and "always_top_bottom" or (CFG.split_sides or "auto") end
 S.sidesForced = function()
-  local s = CFG.split_sides or "auto"
+  local s = S.sidesMode()
   if s == "left_right" or s == "always_left_right" then return true end
   if s == "top_bottom" or s == "always_top_bottom" then return false end
   return nil
 end
 S.splitAlways = function()
-  local s = CFG.split_sides or "auto"
+  local s = S.sidesMode()
   return s == "always_left_right" or s == "always_top_bottom"
 end
 S.layoutLR = function()
@@ -721,11 +736,14 @@ local function roomCamTarget()
         RC.pending = (RC.pending == a) and a or a
         RC.pendingFor = (RC.pendingAt == a) and (RC.pendingFor or 0) + 1 or 1
         RC.pendingAt = a
-        if RC.pendingFor < 6 then a = RC.cur end   -- ~1 с в новой зоне, прежде чем сменить
+        -- v9.31.0: ждали ~1 с (6 проверок) — игрок 2 уходил в новую зону, а камера
+        -- оставалась в старой. Теперь ~0,35 с (cam2_room_wait — число проверок)
+        if RC.pendingFor < (CFG.cam2_room_wait or 2) then a = RC.cur end
       end
     end
     if a ~= RC.cur then
       RC.cur = a; RC.changedAt = S.frames
+      RC.fastExp = true   -- в новой зоне другой свет: яркость подстроить сразу
       if a and not RC.logged[a:GetFName():ToString()] then RC.logged[a:GetFName():ToString()] = true; trail("вторая камера: комната " .. a:GetFName():ToString()) end
     end
   end
@@ -792,8 +810,30 @@ S.keepInView = function(loc, pitch, yaw)
   end
   return pitch, yaw
 end
+-- v9.24.0: ПЛАВНОСТЬ КАМЕРЫ ИГРОКА 2. Раньше камеру двигал общий цикл мода (раз в
+-- ~16 мс, не в такт кадрам), а сглаживание считалось «на вызов»: картинка
+-- игрока 2 подёргивалась. Теперь — каждый кадр и по прошедшему времени.
+-- v9.30.0: ставим камеру вызовом без структур в ответе. K2_SetActorLocationAndRotation
+-- возвращает FHitResult, UE4SS разбирал его в таблицу Lua каждый кадр — и, похоже,
+-- на таком разборе игра падала (23:09). У камеры нет столкновений — он не нужен.
+S.camMove = function(loc, rot)
+  local ok, r = pcall(function() return S.cam2:K2_TeleportTo(loc, rot) end)
+  if ok and r ~= false then return end
+  if not S.camMoveLogged then S.camMoveLogged = true; trail("вторая камера: K2_TeleportTo не сработал (" .. tostring(r) .. ")") end
+  S.cam2:K2_SetActorLocationAndRotation(loc, rot, false, {}, false)
+end
+S.camStep = function()   -- прошло времени с прошлого вызова, в шагах 1/60 с
+  local ok, t = pcall(function() return UEHelpers.GetGameplayStatics():GetRealTimeSeconds(S.pc1) end)
+  if not (ok and type(t) == "number") then return 1 end
+  local d = S.camT and (t - S.camT) or (1 / 60)
+  S.camT = t
+  if d < 0 or d > 0.25 then d = 1 / 60 end
+  return d * 60
+end
 updateCam2Pose = function()
   if not (valid(S.cam2) and valid(S.pc1) and valid(S.p1) and valid(S.buddy)) then return end
+  local step = S.camStep()
+  local function kk(k) return 1 - (1 - k) ^ step end
   -- герой «перенёсся» (смерть, чекпоинт) — камеру ставим сразу, без проезда
   local frozen = false
   pcall(function()
@@ -823,10 +863,18 @@ updateCam2Pose = function()
       -- герой спрятан игрой (смерть) — камера стоит на его последнем месте
       S.camFrozenAt = S.camFrozenAt or S.frames; frozen = true
     elseif S.camFrozenAt and S.frames - S.camFrozenAt < 180 then
-      frozen = true   -- даём игре закончить перенос героя
+      -- даём игре закончить перенос героя: ждём ~0,5 с после последнего скачка
+      -- (v9.32.0; раньше всегда 180 тактов — камера 3–4 с смотрела на старое место)
+      if S.frzPrev == nil or dist(bl, S.frzPrev) > 300 then S.frzAt = S.frames end
+      S.frzPrev = bl
+      frozen = S.frames - (S.frzAt or S.frames) < (CFG.cam2_respawn_wait or 25)
+      if not frozen then
+        S.camSnap = true; RC.pickAt = 0; RC.cur = nil; S.roomSm = nil
+        S.lastBuddyLoc = bl; S.camFrozenAt = nil; S.frzPrev = nil
+      end
     elseif jump > 1500 and not S.camFrozenAt then
       -- герой «улетел» (смерть, перенос) — пару секунд держим камеру на месте
-      S.camFrozenAt = S.frames; frozen = true
+      S.camFrozenAt = S.frames; frozen = true; S.frzPrev = nil
       trail("вторая камера: герой перенёсся — жду и ставлю камеру к нему")
     else
       -- после ожидания (или большого скачка) камера сразу встаёт к герою —
@@ -858,16 +906,17 @@ updateCam2Pose = function()
     -- после смены комнаты переезжаем плавнее
     -- новая комната далеко — не «едем» через полкарты, а ставим сразу
     if dist({ X = rs.x, Y = rs.y, Z = rs.z }, rloc) > 1500 then rs.x, rs.y, rs.z, rs.pitch, rs.yaw = rloc.X, rloc.Y, rloc.Z, rrot.Pitch, rrot.Yaw end
-    local k = (RC.changedAt and S.frames - RC.changedAt < 40) and 0.08 or 0.14
+    -- после смены зоны — быстрый переезд (cam2_room_speed), а не за 0,7 с
+    local k = kk((RC.changedAt and S.frames - RC.changedAt < 25) and (CFG.cam2_room_speed or 0.25) or 0.14)
     rs.x, rs.y, rs.z = lerp(rs.x, rloc.X, k), lerp(rs.y, rloc.Y, k), lerp(rs.z, rloc.Z, k)
     rs.pitch, rs.yaw, rs.fov = lerpAng(rs.pitch, rrot.Pitch, k), lerpAng(rs.yaw, rrot.Yaw, k), lerp(rs.fov, rfov, k)
     local tx, ty = S.p2LookX or 0, S.p2LookY or 0
-    S.p2lx = (S.p2lx or 0) + (tx - (S.p2lx or 0)) * 0.12
-    S.p2ly = (S.p2ly or 0) + (ty - (S.p2ly or 0)) * 0.12
+    S.p2lx = (S.p2lx or 0) + (tx - (S.p2lx or 0)) * kk(0.12)
+    S.p2ly = (S.p2ly or 0) + (ty - (S.p2ly or 0)) * kk(0.12)
     try("cam2 room", function()
       local kp, ky = rs.pitch, rs.yaw
       pcall(function() kp, ky = S.keepInView({ X = rs.x, Y = rs.y, Z = rs.z }, rs.pitch, rs.yaw) end)
-      S.cam2:K2_SetActorLocationAndRotation({ X = rs.x, Y = rs.y, Z = rs.z }, { Pitch = kp + S.p2ly * 10, Yaw = ky + S.p2lx * 15, Roll = 0 }, false, {}, false)
+      S.camMove({ X = rs.x, Y = rs.y, Z = rs.z }, { Pitch = kp + S.p2ly * 10, Yaw = ky + S.p2lx * 15, Roll = 0 })
       local cc = S.cam2.CameraComponent
       if valid(cc) then cc:SetFieldOfView(rs.fov) end
     end)
@@ -893,7 +942,7 @@ updateCam2Pose = function()
     elseif not p1Looking then
       local dyaw = math.abs(((fresh.yaw - S.camBase.yaw + 180) % 360) - 180)
       local dpit = math.abs(fresh.pitch - S.camBase.pitch)
-      if dyaw > 20 or dpit > 15 then S.camDrift = (S.camDrift or 0) + 1 else S.camDrift = 0 end
+      if dyaw > 20 or dpit > 15 then S.camDrift = (S.camDrift or 0) + step else S.camDrift = 0 end
       if S.camDrift > 60 then S.camBase, S.camDrift = fresh, 0; log("вторая камера: новый ракурс (сменилась камера комнаты)") end
     end
     local b = S.camBase
@@ -907,13 +956,14 @@ updateCam2Pose = function()
       sm = { dx = b.dx, dy = b.dy, dz = b.dz, pitch = b.pitch, yaw = b.yaw, bx = bl.X, by = bl.Y, bz = bl.Z }
       S.camSm, S.camSnap = sm, false
     end
-    sm.dx, sm.dy, sm.dz = lerp(sm.dx, b.dx, 0.03), lerp(sm.dy, b.dy, 0.03), lerp(sm.dz, b.dz, 0.03)
-    sm.pitch, sm.yaw = lerpAng(sm.pitch, b.pitch, 0.03), lerpAng(sm.yaw, b.yaw, 0.03)
-    sm.bx, sm.by, sm.bz = lerp(sm.bx, bl.X, 0.18), lerp(sm.by, bl.Y, 0.18), lerp(sm.bz, bl.Z, 0.06)
+    local k3, k18, k6 = kk(0.03), kk(0.18), kk(0.06)
+    sm.dx, sm.dy, sm.dz = lerp(sm.dx, b.dx, k3), lerp(sm.dy, b.dy, k3), lerp(sm.dz, b.dz, k3)
+    sm.pitch, sm.yaw = lerpAng(sm.pitch, b.pitch, k3), lerpAng(sm.yaw, b.yaw, k3)
+    sm.bx, sm.by, sm.bz = lerp(sm.bx, bl.X, k18), lerp(sm.by, bl.Y, k18), lerp(sm.bz, bl.Z, k6)
     -- свой «осмотр» игрока 2 (правый стик), плавно
     local tx, ty = S.p2LookX or 0, S.p2LookY or 0
-    S.p2lx = (S.p2lx or 0) + (tx - (S.p2lx or 0)) * 0.12
-    S.p2ly = (S.p2ly or 0) + (ty - (S.p2ly or 0)) * 0.12
+    S.p2lx = (S.p2lx or 0) + (tx - (S.p2lx or 0)) * kk(0.12)
+    S.p2ly = (S.p2ly or 0) + (ty - (S.p2ly or 0)) * kk(0.12)
     -- v9.15.3: высоту берём не больше 2,5 м над героем: камера игрока 1
     -- бывает высоко над Low (он внизу, камера смотрит на ярус выше), и вторая
     -- камера, повторяя это, висела над Alone и смотрела ей в макушку
@@ -921,7 +971,7 @@ updateCam2Pose = function()
     local loc = { X = sm.bx + sm.dx, Y = sm.by + sm.dy, Z = sm.bz + dzc }
     local kp, ky = sm.pitch, sm.yaw
     pcall(function() kp, ky = S.keepInView(loc, sm.pitch, sm.yaw) end)
-    S.cam2:K2_SetActorLocationAndRotation(loc, { Pitch = kp + S.p2ly * 12, Yaw = ky + S.p2lx * 22, Roll = b.roll }, false, {}, false)
+    S.camMove(loc, { Pitch = kp + S.p2ly * 12, Yaw = ky + S.p2lx * 22, Roll = b.roll })
     local cc = S.cam2.CameraComponent
     if valid(cc) then cc:SetFieldOfView(cm1:GetFOVAngle()) end
   end)
@@ -951,7 +1001,8 @@ local function updateCam2()
     end
     return
   end
-  updateCam2Pose()
+  pcall(S.extGuard)
+  if S.camLoopOn then S.camWant = S.frames else updateCam2Pose() end
   if valid(S.pc2) and valid(S.cam2) and S.frames >= S.camCheckAt then
     S.camCheckAt = S.frames + 180
     local ok, d = pcall(function() return dist(S.pc2.PlayerCameraManager:GetCameraLocation(), S.cam2:K2_GetActorLocation()) end)
@@ -1571,6 +1622,10 @@ end
 -- Каждый получает ту половину, с какой стороны он находится.
 S.decideSplitSides = function()
   S.splitLR, S.p2First = nil, false
+  -- v9.19.0: два монитора — у каждого игрока своя половина, где бы ни стояли
+  -- герои: fixed_sides = "p1_top" (игрок 1 сверху/слева) или "p2_top"
+  local fixed = CFG.fixed_sides
+  if fixed == "p1_top" or fixed == "p2_top" then S.p2First = fixed == "p2_top"; S.p2Geo = S.p2First else fixed = nil end
   if CFG.split_layout_force == "left_right" or CFG.split_layout_force == "top_bottom" then return end
   pcall(function()
     local vs = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary"):GetViewportSize(S.pc1)
@@ -1605,6 +1660,7 @@ S.decideSplitSides = function()
     -- первым стоит игрок 2, игра отдаёт ему камеру и видимость героев.
     -- v9.15.7: светлое пятно движок рисует только в первой половине экрана —
     -- первым ставим того, у кого кукла
+    if fixed then S.p2First = fixed == "p2_top" end
     S.p2Geo = S.p2First
     if S.twoWorlds() then
       local hh = S.lightOwner()
@@ -1678,6 +1734,8 @@ end
 pcall(function()
   RegisterLoadMapPreHook(function()
     if S.playersSwapped then pcall(S.setPlayerOrder, false) end
+    if S.HINT then pcall(S.HINT.clear) end
+    if S.NUI then pcall(S.NUI.drop) end
   end)
 end)
 -- v9.15.10: СТОРОНЫ ПОЛОВИН БЕЗ ПЕРЕСТАНОВКИ ИГРОКОВ. Раньше, чтобы игрок 2
@@ -1754,6 +1812,12 @@ setSplitVisible = function(on)
   end
 end
 
+-- помощник включили или закрыли посреди игры: сменить раскладку половин
+S.relayout = function()
+  local f = S.sidesForced(); if f ~= nil then S.splitLR = f end
+  setSplitVisible(true)
+  pcall(S.applySplitAspect, true)
+end
 local function applyGamepadRouting()
   try("gamepad offset", function() gms().bOffsetPlayerGamepadIds = CFG.gamepad_goes_to_player2 end)
   if S.coop and setSplitVisible then setSplitVisible(S.split) end
@@ -1770,6 +1834,10 @@ local function updateSplit()
       trail("экран: вид игрока 2 не готов (контроллер " .. a .. ", игрок/камера " .. b .. ") — разделить нельзя")
     end
     return
+  end
+  if RC.fastExp then
+    RC.fastExp = nil
+    if S.split and not S.nativeCam then setFastExposure(true); S.exposureResetAt = S.frames + 45 end
   end
   if S.exposureResetAt and S.frames >= S.exposureResetAt then S.exposureResetAt = nil; if not S.nativeCam then setFastExposure(false) end end
   if S.split and not S.nativeCam and S.frames % 4 == 1 then
@@ -1926,7 +1994,7 @@ end
 -- language = "ru" / "en").
 S.EN = {
   ["Сначала включите второго игрока"] = "Turn on Player 2 first",
-  ["Нажимайте A на геймпаде игрока 2…"] = "Press A on Player 2's gamepad…",
+  ["Нажимайте A / Крест на геймпаде игрока 2…"] = "Press A / Cross on Player 2's gamepad…",
   ["Геймпад игрока 2 найден!"] = "Player 2's gamepad found!",
   ["Геймпад игрока 2 не отвечает — проверьте подключение"] = "Player 2's gamepad is not responding — check the connection",
   ["Не нашёл двух героев — загрузите игру"] = "Couldn't find both heroes — load a game first",
@@ -1966,10 +2034,23 @@ S.EN = {
   ["Нажмите кнопку для назначения.  Backspace — отмена"] = "Press a button to assign.  Backspace — cancel",
   ["Стрелки — выбор,  ← → изменить,  Enter — выбрать,  Backspace — назад,  F9 — закрыть"] = "Arrows — select,  ← → change,  Enter — choose,  Backspace — back,  F9 — close",
 }
+-- v9.35.0: другие языки — в ln3_lang.lua; язык берём у игры или из меню («Язык»)
+S.LANGS = {}
+pcall(function()
+  package.loaded["ln3_lang"] = nil
+  local t = require("ln3_lang")
+  if type(t) == "table" then S.LANGS = t end
+end)
+for k, v in pairs({ ["Игра будет на одного"] = "The game will be single-player", ["Подсказки"] = "Hints",
+  ["кнопки обоих игроков"] = "both players' buttons", ["как в игре"] = "as in the game", ["Кнопки геймпада"] = "Gamepad icons",
+  ["Откройте меню паузы: пункт «Кооператив»"] = "Open the pause menu: «Co-op»", ["Язык"] = "Language",
+  ["авто (как в игре)"] = "auto (as in the game)", ["Мод перезагружен"] = "Mod reloaded", ["Тест вибрации"] = "Vibration test" }) do S.EN[k] = S.EN[k] or v end
+S.LANG_LIST = { { "auto", "авто (как в игре)" }, { "ru", "Русский" }, { "en", "English" }, { "de", "Deutsch" }, { "fr", "Français" },
+  { "es", "Español" }, { "it", "Italiano" }, { "pl", "Polski" }, { "pt", "Português" }, { "tr", "Türkçe" }, { "uk", "Українська" } }
 S.gameLanguage = function()
   if S.lang then return S.lang end
   local want = CFG and CFG.language
-  if want == "ru" or want == "en" then S.lang = want; return want end
+  if want == "ru" or want == "en" or (want and S.LANGS[want]) then S.lang = want; return want end
   local code = nil
   pcall(function()
     local lib = StaticFindObject("/Script/Engine.Default__KismetInternationalizationLibrary")
@@ -1984,7 +2065,8 @@ S.gameLanguage = function()
     end)
   end
   if not code or code == "" then return "ru" end   -- не узнали — не запоминаем, спросим позже
-  S.lang = (code:sub(1, 2):lower() == "ru") and "ru" or "en"
+  local c2 = code:sub(1, 2):lower()
+  S.lang = (c2 == "ru" or S.LANGS[c2]) and c2 or "en"
   pcall(function() log("язык интерфейса мода: %s (язык игры %s)", S.lang, code) end)
   return S.lang
 end
@@ -2078,8 +2160,11 @@ S.harvestWords = function()
 end
 S.T = function(s)
   if type(s) ~= "string" or s == "" or S.gameLanguage() == "ru" then return s end
+  -- слова самой игры — только если язык мода тот же, что у игры
   local gw = CFG.game_words
-  if gw and gw.w and gw.w[s] then return gw.w[s] end
+  if (CFG.language == nil or CFG.language == "auto") and gw and gw.w and gw.w[s] then return gw.w[s] end
+  local lt = S.LANGS[S.gameLanguage()]
+  if lt and lt[s] then return lt[s] end
   if S.EN[s] then return S.EN[s] end
   local a, b = s:match("^(.-): (.*)$")
   if a then return S.T(a) .. ": " .. S.T(b) end
@@ -2504,7 +2589,8 @@ end
 -- кнопку на своём геймпаде.
 local DETECT_KEYS = { "Gamepad_FaceButton_Bottom", "Gamepad_FaceButton_Right", "Gamepad_FaceButton_Left", "Gamepad_FaceButton_Top",
   "Gamepad_LeftStick_Up", "Gamepad_LeftStick_Down", "Gamepad_LeftStick_Left", "Gamepad_LeftStick_Right",
-  "Gamepad_DPad_Up", "Gamepad_DPad_Down", "Gamepad_DPad_Left", "Gamepad_DPad_Right", "Gamepad_Special_Right" }
+  "Gamepad_DPad_Up", "Gamepad_DPad_Down", "Gamepad_DPad_Left", "Gamepad_DPad_Right", "Gamepad_Special_Right",
+  "Gamepad_LeftShoulder", "Gamepad_RightShoulder", "Gamepad_LeftTrigger", "Gamepad_RightTrigger" }
 local DETECT_IDS = { 0, 1, 2, 3, 4 }
 local function detectSkip(d)  -- геймпад игрока 1 не перебираем
   local p1 = pcId(S.pc1)
@@ -2516,7 +2602,7 @@ local function startDetect()
   S.detect = { i = 1, frames = 0, total = 0, prevId = p2PadId() }
   detectSkip(S.detect)
   setP2Id(DETECT_IDS[S.detect.i])
-  toast("Нажимайте A на геймпаде игрока 2…")
+  toast("Нажимайте A / Крест на геймпаде игрока 2…")
   log("поиск геймпада игрока 2 начат")
 end
 local function detectTick()
@@ -2527,6 +2613,7 @@ local function detectTick()
   if hit then
     CFG.p2_controller_id = DETECT_IDS[d.i]; CFG.p2_controller_confirmed = true; saveSettings()
     S.detect = nil
+    if S.padW then S.padW.seen = true end
     toast("Геймпад игрока 2 найден!")
     log("геймпад игрока 2 найден: номер контроллера %d", CFG.p2_controller_id)
     S.audioProbe = { S.frames + 1, S.frames + 120, S.frames + 360 }
@@ -2542,7 +2629,61 @@ local function detectTick()
     d.frames = 0; d.i = d.i % #DETECT_IDS + 1; detectSkip(d)
     setP2Id(DETECT_IDS[d.i])
   end
-  if d.total % 150 == 0 then toast("Нажимайте A на геймпаде игрока 2…") end
+  if d.total % 150 == 0 then toast("Нажимайте A / Крест на геймпаде игрока 2…") end
+end
+-- v9.17.1: ГЕЙМПАД СМЕНИЛСЯ. Номер геймпада игрока 2 запоминается, а у того же
+-- DualSense напрямую (без эмуляции Xbox) номер может быть другим. Если с
+-- включения кооператива от игрока 2 нет ни одного нажатия 10 с, ищем заново
+-- (не больше трёх раз). Отдельно отмечаем, если геймпад приходит игроку 1.
+-- разбор: кому и под каким номером приходит геймпад (в меню и в уровне)
+S.padDiag = function()
+  if S.frames % 4 ~= 1 then return end
+  local D = S.padD or { seen = {}, at = -1000 }
+  S.padD = D
+  if not S.coop and S.frames - D.at > 60 then D.at = S.frames; pcall(function() D.pc = findPC1() end) end
+  local list = S.coop and { { S.pc1, "игрок 1" }, { S.pc2, "игрок 2" } } or { { D.pc, "игрок 1" } }
+  local place = S.coop and "кооператив" or "меню или одиночная"
+  for _, e in ipairs(list) do
+    local pc, who = e[1], e[2]
+    local id = valid(pc) and pcId(pc) or nil
+    local key = place .. who .. tostring(id)
+    if id and not D.seen[key] then
+      for _, k in ipairs(DETECT_KEYS) do
+        if isDown(pc, k) then
+          D.seen[key] = true
+          log("геймпад: %s — нажатие у %s, номер %s (%s)", place, who, tostring(id), k)
+          break
+        end
+      end
+    end
+  end
+end
+S.padWatch = function()
+  if CFG.device ~= "gamepad" or not valid(S.pc2) or S.frames % 3 ~= 0 then return end
+  local w = S.padW
+  if not w then w = { from = now(), tries = 0, seen = false }; S.padW = w end
+  if not w.p1Logged and CFG.gamepad_goes_to_player2 then
+    for _, k in ipairs(DETECT_KEYS) do
+      if isDown(S.pc1, k) then
+        w.p1Logged = true
+        log("геймпад приходит игроку 1 (%s), а должен игроку 2", k)
+        break
+      end
+    end
+  end
+  if w.seen or S.detect then return end
+  for _, k in ipairs(DETECT_KEYS) do
+    if isDown(S.pc2, k) then
+      w.seen = true
+      log("геймпад игрока 2: нажатия есть, номер контроллера %s (%s)", tostring(pcId(S.pc2)), k)
+      return
+    end
+  end
+  if w.tries < 3 and now() - w.from > 10 and not lastPauseOpen() then
+    w.tries = w.tries + 1; w.from = now() + 20
+    log("геймпад игрока 2: нажатий нет на номере %s — ищу заново (%d)", tostring(pcId(S.pc2)), w.tries)
+    startDetect()
+  end
 end
 
 local function setCoop(on)
@@ -2567,6 +2708,7 @@ local function setCoop(on)
     pcall(function() S.twc.list, S.twc.at = {}, -10000 end)
     if not acquire() then toast("Не нашёл двух героев — загрузите игру"); return end
     S.coop, S.split = true, false
+    S.padW = nil
     S.audioRespawnDone = false
     pcall(function() if valid(S.ai) and valid(S.buddy) then S.ai.mCurrentCharacter = S.buddy end end)
     S.itemOwners = {}
@@ -5550,6 +5692,43 @@ S.extSubject = function(cam)
   local aL, aA = ang(S.p1), ang(S.buddy)
   return aA < aL, aL, aA
 end
+-- v9.32.0: ОСОБЫЙ ПЛАН, ЗАСТРЯВШИЙ У ИГРОКА 2. Игра заканчивает план у камеры
+-- игрока 1; если герой игрока 2 погиб или ушёл, план у второй камеры оставался
+-- (00:35–00:38: мост, камера в 30–60 м от героя). Снимаем план, когда герой умер,
+-- ушёл намного дальше, чем был в начале плана, или давно вне его кадра.
+S.extGuard = function()
+  local cam = S.cam2External
+  if not valid(cam) or not valid(S.buddy) then S.ext2 = nil; return end
+  if S.frames % 10 ~= 0 then return end
+  local ok, d, ang = pcall(function()
+    local cl, cr = cam:K2_GetActorLocation(), cam:K2_GetActorRotation()
+    pcall(function()
+      local cc = cam.CameraComponent
+      if not valid(cc) then cc = cam.mCameraComponent end
+      if valid(cc) then cl, cr = cc:K2_GetComponentLocation(), cc:K2_GetComponentRotation() end
+    end)
+    local h = S.buddyLoc and S.buddyLoc() or S.buddy:K2_GetActorLocation()
+    local dx, dy, dz = h.X - cl.X, h.Y - cl.Y, h.Z + 40 - cl.Z
+    local l = math.max(1, math.sqrt(dx * dx + dy * dy + dz * dz))
+    local fy, fp = math.rad(cr.Yaw), math.rad(cr.Pitch)
+    local c = (dx * math.cos(fp) * math.cos(fy) + dy * math.cos(fp) * math.sin(fy) + dz * math.sin(fp)) / l
+    return l, math.deg(math.acos(math.max(-1, math.min(1, c))))
+  end)
+  if not ok then return end
+  local e = S.ext2
+  if not e or e.cam ~= cam then e = { cam = cam, d0 = d, bad = 0 }; S.ext2 = e end
+  local dead = S.dyingNow or S.p2Faded or S.camFrozenAt ~= nil
+  local lost = d > math.max(CFG.ext_max_dist or 2500, e.d0 * 1.7) or ang > (CFG.ext_max_angle or 40)
+  e.bad = lost and e.bad + 1 or 0
+  if not dead and e.bad < 8 then return end
+  local nm = "?"; pcall(function() nm = cam:GetFName():ToString() end)
+  trail(string.format("камера 2: снял особый план %s (%s: до героя %.0f см, в начале %.0f, от центра %.0f°)",
+    nm, dead and "герой погиб или перенёсся" or "герой далеко или вне кадра", d, e.d0, ang))
+  S.cam2External, S.ext2 = nil, nil
+  -- иначе при следующем разделении план вернулся бы снова
+  if S.cam1Ext and S.cam1Ext.cam == cam then S.cam1Ext = nil end
+  S.roomSm, RC.cur, RC.pickAt, S.camSnap = nil, nil, 0, true
+end
 -- чей особый план: у Alone — отдаём второй половине, у игрока 1 снимаем
 -- (стоп откладывается, если план только начинается: run(f) выполняет f)
 S.extDecide = function(cm, cam, ease, run)
@@ -6840,6 +7019,8 @@ S.SPLIT_SIDES = { { "auto", "Авто (как стоят герои)" }, { "top_
 local SPLIT_MODES = { { "auto", "Авто (когда не видно)" }, { "distance", "По расстоянию" }, { "always", "Всегда разделён" }, { "never", "Всегда общий" } }
 local LAYOUTS = { { "top_bottom", "Сверху и снизу" }, { "left_right", "Слева и справа" } }
 local DEVICES = { { "keyboard", "Клавиатура (правая часть)" }, { "gamepad", "Геймпад" } }
+S.HINT_MODES = { { "both", "кнопки обоих игроков" }, { "off", "как в игре" } }
+S.PAD_ICONS = { { "playstation", "PlayStation" }, { "xbox", "Xbox" } }
 local function optTitle(list, v) for _, o in ipairs(list) do if o[1] == v then return o[2] end end return tostring(v) end
 local function optCycle(list, v, dir)
   local i = 1; for j, o in ipairs(list) do if o[1] == v then i = j end end
@@ -6869,6 +7050,14 @@ local function mainMenu()
       { label = function() return "Разделение" end, value = function() return optTitle(S.SPLIT_SIDES, CFG.split_sides or "auto") end,
         left = function() CFG.split_sides = optCycle(S.SPLIT_SIDES, CFG.split_sides or "auto", -1); changed() end,
         right = function() CFG.split_sides = optCycle(S.SPLIT_SIDES, CFG.split_sides or "auto", 1); changed() end },
+      { label = function() return "Подсказки" end, value = function() return optTitle(S.HINT_MODES, CFG.hints or "both") end,
+        act = function() CFG.hints = optCycle(S.HINT_MODES, CFG.hints or "both", 1); changed() end,
+        left = function() CFG.hints = optCycle(S.HINT_MODES, CFG.hints or "both", -1); changed() end,
+        right = function() CFG.hints = optCycle(S.HINT_MODES, CFG.hints or "both", 1); changed() end },
+      { label = function() return "Кнопки геймпада" end, value = function() return optTitle(S.PAD_ICONS, CFG.pad_icons or "playstation") end,
+        act = function() CFG.pad_icons = optCycle(S.PAD_ICONS, CFG.pad_icons or "playstation", 1); changed() end,
+        left = function() CFG.pad_icons = optCycle(S.PAD_ICONS, CFG.pad_icons or "playstation", -1); changed() end,
+        right = function() CFG.pad_icons = optCycle(S.PAD_ICONS, CFG.pad_icons or "playstation", 1); changed() end },
       { label = function() return "Кнопки игрока 2  >" end, value = function() return "" end,
         act = function() S.menu, S.sel = buildMenu("keys"), 1 end },
       { label = function() return "Сбросить настройки" end, value = function() return "" end,
@@ -6923,6 +7112,9 @@ local function menuInput()
 end
 
 local function toggleMenu()
+  -- v9.27.0: отдельного меню больше нет — F9 открывает страницу «Кооператив» в меню
+  -- паузы (или в главном меню). Прежнее окно: f9_old_menu = true в settings.lua
+  if CFG.f9_old_menu ~= true then S.menuOpen = false; S.openCoopPage(); return end
   S.menuOpen = not S.menuOpen
   if S.menuOpen then
     S.pc1 = findPC1()
@@ -7027,10 +7219,117 @@ local function hideUI()
   if valid(UI.root) and UI.sig ~= "hidden" then UI.sig = "hidden"; try("hide", function() UI.root:SetVisibility(VIS_COLLAPSED) end) end
 end
 
+-- v9.26.0: МЕНЮ F9 И УВЕДОМЛЕНИЯ В ИНТЕРФЕЙСЕ ИГРЫ. Строки — игровой виджет текста
+-- (KeybindingTextblock, тот же, что в подсказках): шрифт игры, невыбранные строки
+-- бледнее, как в её меню. Экран разделён — своя копия на половине каждого игрока.
+-- Не получилось — прежнее окно. Выключить: native_ui = false в settings.lua.
+S.NUI = (function()
+  local N = { off = false, roots = nil, sig = nil, both = false }
+  local KB = "/Game/UI/Menus/MenuItems/KeybindingTextblock"
+  local function kbClass()
+    local c = StaticFindObject(KB .. ".KeybindingTextblock_C")
+    if not valid(c) then LoadAsset(KB); c = StaticFindObject(KB .. ".KeybindingTextblock_C") end
+    return valid(c) and c or nil
+  end
+  local function rootFor(pc, both)
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    local kb = kbClass(); if not kb then error("нет класса KeybindingTextblock") end
+    local rc = cls("/Script/Kosmos.KosmosUserWidget") or cls("/Script/UMG.UserWidget")
+    local root = lib:Create(pc, rc, pc)
+    if not valid(root) then error("не создан корень") end
+    local tree = root.WidgetTree
+    if not valid(tree) then tree = newWidget("/Script/UMG.WidgetTree", root); root.WidgetTree = tree end
+    local outer = newWidget("/Script/UMG.Border", tree)
+    outer:SetBrushColor({ R = 0, G = 0, B = 0, A = 0 })
+    outer:SetHorizontalAlignment(2); outer:SetVerticalAlignment(2)
+    outer:SetPadding({ Left = 0, Top = 40, Right = 0, Bottom = 40 })
+    local panel = newWidget("/Script/UMG.Border", tree)
+    panel:SetPadding({ Left = 46, Top = 22, Right = 46, Bottom = 22 })
+    outer:SetContent(panel)
+    local box = newWidget("/Script/UMG.VerticalBox", tree)
+    panel:SetContent(box)
+    local lines = {}
+    for i = 1, MAXLINES do
+      local w = lib:Create(pc, kb, pc)
+      if not valid(w) then error("не создана строка") end
+      box:AddChildToVerticalBox(w)
+      w:SetVisibility(VIS_COLLAPSED)
+      lines[i] = w
+    end
+    tree.RootWidget = outer
+    root:SetVisibility(VIS_COLLAPSED)
+    if both then
+      if root:AddToPlayerScreen(1000) == false then error("не добавился на половину игрока") end
+    else root:AddToViewport(1000) end
+    return { root = root, outer = outer, panel = panel, lines = lines }
+  end
+  N.drop = function()
+    for _, r in ipairs(N.roots or {}) do pcall(function() if valid(r.root) then r.root:RemoveFromParent() end end) end
+    N.roots, N.sig = nil, nil
+  end
+  N.hide = function()
+    if not N.roots or N.sig == "hidden" then return end
+    N.sig = "hidden"
+    for _, r in ipairs(N.roots) do pcall(function() if valid(r.root) then r.root:SetVisibility(VIS_COLLAPSED) end end) end
+  end
+  N.render = function(lines, mode)
+    if N.off or CFG.native_ui == false then return false end
+    if not valid(S.pc1) then S.pc1 = findPC1() end
+    if not valid(S.pc1) then return false end
+    local both = (S.coop and S.split and valid(S.pc2)) and true or false
+    local parts = { mode, tostring(both) }
+    for _, l in ipairs(lines) do parts[#parts + 1] = l[1] .. (l[2] == GOLD and "*" or l[2] == GREY and "-" or "") end
+    local sig = table.concat(parts, "\n")
+    local alive = N.roots ~= nil and N.both == both
+    if alive then for _, r in ipairs(N.roots) do if not valid(r.root) then alive = false end end end
+    if alive and sig == N.sig then return true end
+    local ok, err = pcall(function()
+      if not alive then
+        N.drop(); N.roots, N.both = {}, both
+        trail("интерфейс игры: создаю " .. (both and "на половинах" or "на весь экран"))
+        for _, pc in ipairs(both and { S.pc1, S.pc2 } or { S.pc1 }) do N.roots[#N.roots + 1] = rootFor(pc, both) end
+      end
+      -- общий экран в окне двух мониторов виден только серединой — уведомление туда же
+      local tall = false
+      pcall(function() local v = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary"):GetViewportSize(S.pc1); tall = v.Y > v.X end)
+      for _, r in ipairs(N.roots) do
+        local menu = mode == "menu"
+        r.outer:SetVerticalAlignment((menu or (tall and not both)) and 2 or 1)
+        r.panel:SetBrushColor({ R = 0, G = 0, B = 0, A = menu and 0.82 or 0.55 })
+        -- уведомление — мельче, чем подсказка игры
+        local sc = menu and 1.0 or (CFG.toast_scale or 0.55)
+        r.panel:SetRenderTransformPivot({ X = 0.5, Y = 0.0 })
+        r.panel:SetRenderScale({ X = sc, Y = sc })
+        for i = 1, MAXLINES do
+          local w, l = r.lines[i], lines[i]
+          if l then
+            w:SetText((l[1]:gsub("← →", "влево/вправо")), true)
+            w:SetRenderOpacity((not menu or l[2] == GOLD) and 1.0 or l[2] == GREY and 0.45 or 0.6)
+            w:SetVisibility(VIS_VISIBLE_NOHIT)
+          else w:SetVisibility(VIS_COLLAPSED) end
+        end
+        r.root:SetVisibility(VIS_VISIBLE_NOHIT)
+      end
+    end)
+    if not ok then
+      N.drop(); N.off = true
+      log("интерфейс игры: не получилось (%s) — прежнее окно", tostring(err))
+      return false
+    end
+    N.sig = sig
+    return true
+  end
+  return N
+end)()
+-- показать строки: виджетами игры, а если не вышло — прежним окном
+S.drawLines = function(lines, mode)
+  if S.NUI.render(lines, mode) then hideUI(); return end
+  if buildUI() then renderLines(lines, mode) end
+end
+
 local function updateUI()
   local showToast = S.toast and now() < S.toastUntil
-  if not (S.menuOpen or showToast) then hideUI(); return end
-  if not buildUI() then return end
+  if not (S.menuOpen or showToast) then S.NUI.hide(); hideUI(); return end
   if S.menuOpen then
     local lines = { { S.T(S.menu.title), GOLD }, { " ", WHITE } }
     for i, it in ipairs(S.menu.items) do
@@ -7044,9 +7343,9 @@ local function updateUI()
     lines[#lines + 1] = { S.T(S.capture and "Нажмите кнопку для назначения.  Backspace — отмена"
       or "Стрелки — выбор,  ← → изменить,  Enter — выбрать,  Backspace — назад,  F9 — закрыть"), GREY }
     if showToast then lines[#lines + 1] = { S.toast, GOLD } end
-    renderLines(lines, "menu")
+    S.drawLines(lines, "menu")
   else
-    renderLines({ { S.toast, WHITE } }, "toast")
+    S.drawLines({ { S.toast, WHITE } }, "toast")
   end
 end
 
@@ -7129,6 +7428,12 @@ local function coopItems()
     { function() return "Найти геймпад игрока 2" end, function() S.detectPending = true; toast("Закройте паузу и нажимайте A на геймпаде игрока 2") end },
     { function() return "Разделение: " .. optTitle(S.SPLIT_SIDES, CFG.split_sides or "auto") end,
       function() CFG.split_sides = optCycle(S.SPLIT_SIDES, CFG.split_sides or "auto", 1); saveSettings() end },
+    { function() return "Подсказки: " .. optTitle(S.HINT_MODES, CFG.hints or "both") end,
+      function() CFG.hints = optCycle(S.HINT_MODES, CFG.hints or "both", 1); saveSettings() end },
+    { function() return "Кнопки геймпада: " .. optTitle(S.PAD_ICONS, CFG.pad_icons or "playstation") end,
+      function() CFG.pad_icons = optCycle(S.PAD_ICONS, CFG.pad_icons or "playstation", 1); saveSettings() end },
+    { function() return "Язык: " .. optTitle(S.LANG_LIST, CFG.language or "auto") end,
+      function() CFG.language = optCycle(S.LANG_LIST, CFG.language or "auto", 1); S.lang = nil; saveSettings() end },
     { function() return "Кнопки игрока 2" end, function() showPage("keys") end },
     { function() return "Сбросить настройки" end, function() CFG = deepcopy(DEFAULTS); CFG.split = "auto"; applyLayout(); saveSettings(); PM.rebuildKeys = true end },
     { function() return "Назад" end, function() showPage(nil) end },
@@ -7448,10 +7753,1101 @@ local function captureTick()
   if not PM.page then toast("Назначено: " .. keyTitle(k)) end
 end
 
+------------------------------------------------------------------ подсказки и обучение для двоих
+-- v9.16.0: ПОДСКАЗКИ В КООПЕРАТИВЕ. Обучение игра показывает через HUD
+-- контроллера героя (KosmosTutorialTrigger → KosmosHUDComponent →
+-- KosmosTutorialHUDWidget). При общем экране половина игрока 2 не рисуется,
+-- и его подсказки не видны; к тому же значок кнопки игра рисует только для
+-- одного устройства. Мод сам показывает подсказку внизу экрана: текст из игры
+-- и кнопки обоих игроков сразу (например, игрок 1 — клавиатура, игрок 2 —
+-- DualSense). Источники: виджеты обучения игры, срабатывание обучающих зон
+-- (bHasBeenTriggered), а если игра в кооперативе зону не включила — сама зона,
+-- в которую зашёл герой. Всё увиденное пишется в trail.txt («подсказка: …»).
+-- CFG.hints: "both" — показывать (по умолчанию), "off" — как в игре.
+-- CFG.pad_icons: "playstation" (Крест, R2…) или "xbox" (A, RT…).
+-- всё внутри функции: у главного файла предел в 200 локальных имён
+S.HINT = (function()
+local HINT = { root = nil, failed = false, sig = nil, lines = {}, trig = {}, trigAt = -100000, trigWorld = nil,
+  tst = {}, wst = {}, cur = nil, recent = {} }
+local HINT_TYPES = { [0] = "оба", [1] = "главный (одиночная)", [2] = "второй (одиночная)", [3] = "главный", [4] = "второй" }
+local PAD_PS = {
+  Gamepad_FaceButton_Bottom = "Крест", Gamepad_FaceButton_Right = "Круг", Gamepad_FaceButton_Left = "Квадрат", Gamepad_FaceButton_Top = "Треугольник",
+  Gamepad_RightTrigger = "R2", Gamepad_RightTriggerAxis = "R2", Gamepad_LeftTrigger = "L2", Gamepad_LeftTriggerAxis = "L2",
+  Gamepad_RightShoulder = "R1", Gamepad_LeftShoulder = "L1", Gamepad_RightThumbstick = "R3", Gamepad_LeftThumbstick = "L3",
+  Gamepad_Special_Right = "Options", Gamepad_Special_Left = "Create",
+}
+local PAD_XB = {
+  Gamepad_FaceButton_Bottom = "A", Gamepad_FaceButton_Right = "B", Gamepad_FaceButton_Left = "X", Gamepad_FaceButton_Top = "Y",
+  Gamepad_RightTrigger = "RT", Gamepad_RightTriggerAxis = "RT", Gamepad_LeftTrigger = "LT", Gamepad_LeftTriggerAxis = "LT",
+  Gamepad_RightShoulder = "RB", Gamepad_LeftShoulder = "LB", Gamepad_RightThumbstick = "RS", Gamepad_LeftThumbstick = "LS",
+  Gamepad_Special_Right = "Menu", Gamepad_Special_Left = "View",
+}
+local PAD_COMMON = {
+  Gamepad_LeftX = "левый стик", Gamepad_LeftY = "левый стик", Gamepad_Left2D = "левый стик",
+  Gamepad_LeftStick_Up = "левый стик", Gamepad_LeftStick_Down = "левый стик", Gamepad_LeftStick_Left = "левый стик", Gamepad_LeftStick_Right = "левый стик",
+  Gamepad_RightX = "правый стик", Gamepad_RightY = "правый стик", Gamepad_Right2D = "правый стик",
+  Gamepad_RightStick_Up = "правый стик", Gamepad_RightStick_Down = "правый стик", Gamepad_RightStick_Left = "правый стик", Gamepad_RightStick_Right = "правый стик",
+  Gamepad_DPad_Up = "крестовина вверх", Gamepad_DPad_Down = "крестовина вниз", Gamepad_DPad_Left = "крестовина влево", Gamepad_DPad_Right = "крестовина вправо",
+}
+local KB_EXTRA = { LeftMouseButton = "ЛКМ", RightMouseButton = "ПКМ", MiddleMouseButton = "СКМ", ThumbMouseButton = "Мышь 4", ThumbMouseButton2 = "Мышь 5",
+  MouseX = "мышь", MouseY = "мышь", Mouse2D = "мышь", MouseScrollUp = "колесо вверх", MouseScrollDown = "колесо вниз", MouseWheelAxis = "колесо",
+  Escape = "Esc", Tab = "Tab", CapsLock = "Caps Lock", Delete = "Delete", Insert = "Insert", Home = "Home", End = "End", PageUp = "Page Up", PageDown = "Page Down" }
+-- что делает игрок 2 на геймпаде — его кнопки из настроек мода (по имени действия игры)
+local HINT_P2ACT = { { "jump", "jump" }, { "grab", "grab" }, { "interact", "grab" }, { "crouch", "crouch" }, { "sprint", "sprint" },
+  { "run", "sprint" }, { "throw", "throw" }, { "weapon", "weapon" }, { "equip", "weapon" }, { "tool", "weapon" } }
+local HINT_P2MOVE = { { "forward", "up", "down" }, { "right", "right", "left" } }
+
+local function hintKey(k)
+  if type(k) ~= "string" or k == "" then return nil end
+  if k:find("^Gamepad") then
+    local t = (CFG.pad_icons == "xbox" and PAD_XB or PAD_PS)[k] or PAD_COMMON[k]
+    if t then return t end
+    return (k:gsub("^Gamepad_", ""):gsub("_", " "))
+  end
+  return KB_EXTRA[k] or keyTitle(k)
+end
+
+-- действия и оси игры → клавиши (читаем заново для каждой подсказки: игрок мог переназначить)
+HINT.mapIndex = function()
+  local idx, n = {}, 0
+  local function add(name, key, neg)
+    local ln = name:lower(); local e = idx[ln]
+    if not e then e = { kb = {}, pad = {}, kbNeg = {}, padNeg = {} }; idx[ln] = e; n = n + 1 end
+    local list = key:find("^Gamepad") and (neg and e.padNeg or e.pad) or (neg and e.kbNeg or e.kb)
+    for _, x in ipairs(list) do if x == key then return end end
+    list[#list + 1] = key
+  end
+  pcall(function()
+    local ins = StaticFindObject("/Script/Engine.Default__InputSettings")
+    ins.ActionMappings:ForEach(function(_, el) pcall(function() local m = el:get(); add(m.ActionName:ToString(), m.Key.KeyName:ToString(), false) end) end)
+    ins.AxisMappings:ForEach(function(_, el) pcall(function() local m = el:get(); add(m.AxisName:ToString(), m.Key.KeyName:ToString(), (tonumber(m.Scale) or 1) < 0) end) end)
+  end)
+  if not HINT.namesLogged and n > 0 then
+    HINT.namesLogged = true
+    local names = {}; for k in pairs(idx) do names[#names + 1] = k end; table.sort(names)
+    trail("подсказка: действия игры — " .. table.concat(names, ", "))
+  end
+  return idx
+end
+
+local function hintJoin(keys, max)
+  local t, seen = {}, {}
+  for _, k in ipairs(keys or {}) do
+    local s = hintKey(k)
+    if s and not seen[s] then seen[s] = true; t[#t + 1] = s end
+    if #t >= (max or 2) then break end
+  end
+  return #t > 0 and table.concat(t, " / ") or nil
+end
+
+-- действующая кнопка действия по данным игры: scheme 1 — геймпад, 2 — клавиатура и мышь
+HINT.rawKey = function(name, scheme, neg)
+  local r = nil
+  pcall(function()
+    local lib = StaticFindObject("/Script/Kosmos.Default__KosmosInputBPLibrary")
+    local k = lib:GetKeyForMapping(S.pc1, { Value = name }, scheme, neg == true).KeyName:ToString()
+    if k ~= "" and k ~= "None" then r = k end
+  end)
+  return r
+end
+HINT.gameKey = function(name, scheme, neg) return hintKey(HINT.rawKey(name, scheme, neg)) end
+-- клавиши действия для значков: игрока 1 и игрока 2
+HINT.keyPair = function(name, neg)
+  local kb, pad = HINT.rawKey(name, 2, neg), HINT.rawKey(name, 1, neg)
+  local ln = name:lower()
+  local function own(tbl) for _, a in ipairs(HINT_P2ACT) do if ln:find(a[1], 1, true) and tbl[a[2]] then return tbl[a[2]] end end end
+  if CFG.device == "gamepad" then
+    return (CFG.gamepad_goes_to_player2 and kb or pad), ((not S.real) and own(CFG.gamepad or {}) or pad)
+  end
+  local k2 = own(CFG.keyboard or {})
+  if not k2 then for _, m in ipairs(HINT_P2MOVE) do if ln:find(m[1], 1, true) then k2 = (CFG.keyboard or {})[neg and m[3] or m[2]]; break end end end
+  return kb, k2 or kb
+end
+-- подписи кнопок одного действия игры для игрока 1 и игрока 2
+HINT.labels = function(idx, name, neg)
+  local ln = (name or ""):lower()
+  local e = idx[ln] or { kb = {}, pad = {}, kbNeg = {}, padNeg = {} }
+  local function pick(pos, ng) if neg and #ng > 0 then return ng end if #pos > 0 then return pos end return ng end
+  local kb = HINT.gameKey(name, 2, neg) or hintJoin(pick(e.kb, e.kbNeg))
+  local pad = HINT.gameKey(name, 1, neg) or hintJoin(pick(e.pad, e.padNeg))
+  local p1, p2
+  if CFG.device == "gamepad" then
+    -- геймпад №1 у игрока 2 — игрок 1 на клавиатуре; иначе у каждого свой геймпад
+    p1 = CFG.gamepad_goes_to_player2 and (kb or pad) or (pad or kb)
+    p2 = pad
+    local g = CFG.gamepad or {}
+    -- герой отдан игроку 2 «напрямую» (S.real) — действуют кнопки самой игры;
+    -- кнопки из настроек мода работают, только когда напарник идёт через ИИ
+    if not S.real then
+      for _, a in ipairs(HINT_P2ACT) do if ln:find(a[1], 1, true) and g[a[2]] then p2 = hintKey(g[a[2]]); break end end
+    end
+  else
+    -- игрок 2 на правой части клавиатуры, игрок 1 — левая часть или геймпад
+    p1 = (kb and pad) and (kb .. " или " .. pad) or kb or pad
+    local k = CFG.keyboard or {}
+    p2 = nil
+    for _, a in ipairs(HINT_P2ACT) do if ln:find(a[1], 1, true) and k[a[2]] then p2 = hintKey(k[a[2]]); break end end
+    if not p2 then
+      for _, m in ipairs(HINT_P2MOVE) do
+        if ln:find(m[1], 1, true) then p2 = hintKey(neg and k[m[3]] or k[m[2]]) or "стрелки"; break end
+      end
+    end
+  end
+  return p1, p2
+end
+
+-- текст подсказки (без разметки значков) и строка с кнопками обоих игроков
+HINT.compose = function(text, maps, neg)
+  local idx = HINT.mapIndex()
+  local p1s, p2s, inline = {}, {}, {}
+  for i, m in ipairs(maps or {}) do
+    local a, b = HINT.labels(idx, m, neg)
+    p1s[#p1s + 1] = a or "—"
+    p2s[#p2s + 1] = b or "—"
+    inline[i] = (a and b and a ~= b) and (a .. " / " .. b) or a or b
+    inline[m:lower()] = inline[i]
+  end
+  local t = tostring(text or "")
+  local function token(x)
+    local n = tonumber(x)
+    local r = (n and inline[n + 1]) or inline[x:lower()]
+    return r or ""
+  end
+  local nkey = 0
+  t = t:gsub("%[%$KEY%]", function() nkey = nkey + 1; return inline[nkey] or "" end)
+  t = t:gsub("{([%w_]+)}", token)
+  t = t:gsub("<img[^>]-id=\"([%w_]+)\"[^>]*/>", token)
+  t = t:gsub("<[^>]*/>", ""):gsub("</?[%w_.]+[^>]*>", "")
+  t = t:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub(" ([,.!?:;])", "%1")
+  local sub = nil
+  if #p1s > 0 or #p2s > 0 then
+    sub = string.format("Игрок 1 (%s): %s        Игрок 2 (%s): %s",
+      heroName(S.p1), #p1s > 0 and table.concat(p1s, ", ") or "—", heroName(S.buddy), #p2s > 0 and table.concat(p2s, ", ") or "—")
+  end
+  return t, sub
+end
+
+HINT.build = function()
+  if HINT.failed then return false end
+  if valid(HINT.root) then
+    local ok, inVp = pcall(function() return HINT.root:IsInViewport() end)
+    if ok and not inVp then pcall(function() HINT.root:AddToViewport(990) end) end
+    return true
+  end
+  if not valid(S.pc1) then return false end
+  local ok, err = pcall(function()
+    local root = createRootWidget(); if not root then error("не удалось создать базовый виджет") end
+    local tree = root.WidgetTree
+    if not valid(tree) then tree = newWidget("/Script/UMG.WidgetTree", root); root.WidgetTree = tree end
+    local outer = newWidget("/Script/UMG.Border", tree)
+    outer:SetBrushColor({ R = 0, G = 0, B = 0, A = 0 })
+    outer:SetHorizontalAlignment(2); outer:SetVerticalAlignment(3)
+    outer:SetPadding({ Left = 0, Top = 0, Right = 0, Bottom = 96 })
+    local panel = newWidget("/Script/UMG.Border", tree)
+    panel:SetBrushColor({ R = 0, G = 0, B = 0, A = 0.6 })
+    panel:SetPadding({ Left = 34, Top = 14, Right = 34, Bottom = 14 })
+    outer:SetContent(panel)
+    local box = newWidget("/Script/UMG.VerticalBox", tree)
+    panel:SetContent(box)
+    HINT.lines = {}
+    for i = 1, 2 do
+      local tb = newWidget("/Script/UMG.TextBlock", tree)
+      box:AddChildToVerticalBox(tb)
+      pcall(function() tb:SetJustification(1) end)
+      HINT.lines[i] = tb
+    end
+    tree.RootWidget = outer
+    root:SetVisibility(VIS_COLLAPSED)
+    root:AddToViewport(990)
+    HINT.root, HINT.sig = root, nil
+  end)
+  if not ok then HINT.failed = true; log("подсказки: окно создать не удалось: %s", tostring(err)); return false end
+  return true
+end
+
+HINT.hide = function()
+  if valid(HINT.root) and HINT.sig ~= "hidden" then HINT.sig = "hidden"; pcall(function() HINT.root:SetVisibility(VIS_COLLAPSED) end) end
+end
+
+-- v9.17.0: ПОДСКАЗКА В ИНТЕРФЕЙСЕ ИГРЫ. Создаём такой же виджет, каким
+-- подсказки показывает сама игра (TutorialWidget_C): каждая метка [$KEY]
+-- удвоена, первый значок — кнопка игрока 1, второй — игрока 2. Игра при
+-- каждом касании геймпада или клавиатуры меняет ВСЕ значки на это устройство,
+-- поэтому нужные картинки возвращаем раз в 10 кадров.
+HINT.texFor = function(keys)
+  local out = {}
+  local lut = StaticFindObject("/Game/UI/HUD/ButtonIcons/ButtonTextures.ButtonTextures")
+  if not valid(lut) then return out end
+  lut.KeyTextures:ForEach(function(k, v)
+    pcall(function()
+      local kn = k:get().KeyName:ToString()
+      if not keys[kn] then return end
+      local kt, t = v:get(), nil
+      if not valid(kt) then return end
+      if kt.bGamepadKeyImage == true then
+        if CFG.pad_icons == "xbox" then t = kt.GamepadKeyTextures.XB_GamepadKeyTexture else t = kt.GamepadKeyTextures.PS5_GamepadKeyTexture end
+      else t = kt.KeyboardKeyTextures.KeyboardKeyTexture end
+      if valid(t) then out[kn] = t end
+    end)
+  end)
+  return out
+end
+-- v9.22.0: экран разделён — подсказка на каждой половине (свой виджет у каждого
+-- игрока), общий — одна на всё окно
+HINT.natPcs = function()
+  if S.split and valid(S.pc1) and valid(S.pc2) then return { S.pc1, S.pc2 } end
+  return { S.pc1 }
+end
+HINT.natOwn = function(w)
+  local n = HINT.nat
+  if not n then return false end
+  for _, x in ipairs(n.ws or {}) do if valid(x) and x:GetAddress() == w:GetAddress() then return true end end
+  return false
+end
+HINT.nativeShow = function(c)
+  local n = HINT.nat
+  if n and n.key == c.key and n.split == (S.split and true or false) and valid(n.w) then return true end
+  HINT.nativeHide()
+  if c.nativeFailed then return false end
+  c.nativeFailed = true                       -- снимем, если всё получится
+  local maps, text = c.maps or {}, c.text or ""
+  local _, nk = text:gsub("%[%$KEY%]", "")
+  if #maps == 0 or nk ~= #maps then return false end
+  local ok, err = pcall(function()
+    local cl = StaticFindObject("/Game/UI/HUD/Tutorials/TutorialWidget.TutorialWidget_C")
+    if not valid(cl) then
+      LoadAsset("/Game/UI/HUD/Tutorials/TutorialWidget")
+      cl = StaticFindObject("/Game/UI/HUD/Tutorials/TutorialWidget.TutorialWidget_C")
+    end
+    if not valid(cl) then error("нет класса TutorialWidget") end
+    trail("подсказка: создаю виджет игры")
+    local arr, keys, plan = {}, {}, {}
+    for _, m in ipairs(maps) do
+      local a, b = HINT.keyPair(m, c.neg)
+      arr[#arr + 1] = { Value = m }; arr[#arr + 1] = { Value = m }
+      plan[#plan + 1] = a or false; plan[#plan + 1] = b or false
+      if a then keys[a] = true end
+      if b then keys[b] = true end
+    end
+    -- для составных значков: клавиши движения игрока 1 и левый стик
+    local mv = {}
+    for nm, act in pairs({ Top = "ActionLocomotionForward", Bottom = "ActionLocomotionBackward", Left = "ActionLocomotionLeft", Right = "ActionLocomotionRight" }) do
+      local dflt = { Top = "W", Bottom = "S", Left = "A", Right = "D" }
+      local k = HINT.rawKey(act, 2, false)
+      if not k or k:find("^Gamepad") then k = dflt[nm] end
+      mv[nm] = k; keys[k] = true
+    end
+    keys["Gamepad_LeftX"] = true
+    local tex = HINT.texFor(keys)
+    local wasd = {}; for nm, k in pairs(mv) do wasd[nm] = tex[k] end
+    local both = S.split and true or false
+    HINT.nat = { w = nil, ws = {}, key = c.key, split = both, glyphs = {}, keys = {}, tex = tex, wasd = wasd, hidden = {} }
+    for pi, pc in ipairs(HINT.natPcs()) do
+      local w = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):Create(pc, cl, pc)
+      if not valid(w) then error("виджет не создан") end
+      w.TutorialText = FText((text:gsub("%[%$KEY%]", "[$KEY] / [$KEY]")))
+      w.TimeToShow = 60.0; w.ShouldIgnoreTimeout = true; w.IsNegativeValue = c.neg == true
+      w.ButtonMappings = arr
+      local before = {}
+      for _, g in ipairs(FindAllOf("GlyphWidget_C") or {}) do if valid(g) then before[g:GetAddress()] = true end end
+      HINT.nat.w = HINT.nat.w or w
+      HINT.nat.ws[#HINT.nat.ws + 1] = w
+      if both then
+        if w:AddToPlayerScreen(900) == false then error("не добавился на половину игрока") end
+      else w:AddToViewport(900) end
+      -- v9.28.0: размер. Игра увеличивает интерфейс по меньшей стороне окна, и в окне
+      -- на два экрана подсказка выходит крупной — уменьшаем строку (hint_scale)
+      pcall(function()
+        local v = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary"):GetViewportSize(S.pc1)
+        local k = (both or v.Y > v.X) and (CFG.hint_scale or 0.55) or 1.0
+        local m = w.Message
+        if k ~= 1.0 and valid(m) then m:SetRenderScale({ X = k, Y = k }) end
+        -- v9.29.0: на половинах поднимаем над краем; второй экран меньше, у его
+        -- половины низ срезан, поэтому игроку 2 — выше (hint_lift, hint_lift_p2)
+        if both and valid(m) then
+          local up = (pi == 2 and S.twoMon) and (CFG.hint_lift_p2 or 80) or (CFG.hint_lift or 25)
+          m:SetRenderTranslation({ X = 0, Y = -up })
+        end
+      end)
+      local gl = {}
+      for _, g in ipairs(FindAllOf("GlyphWidget_C") or {}) do if valid(g) and not before[g:GetAddress()] then gl[#gl + 1] = g end end
+      if #gl ~= #plan then error(string.format("значков %d вместо %d", #gl, #plan)) end
+      -- номер в имени убывает с каждым новым объектом: больший номер — левее
+      local function num(g) return tonumber(g:GetFName():ToString():match("(%d+)$")) or 0 end
+      table.sort(gl, function(x, y) return num(x) > num(y) end)
+      for i, g in ipairs(gl) do HINT.nat.glyphs[#HINT.nat.glyphs + 1] = g; HINT.nat.keys[#HINT.nat.keys + 1] = plan[i] end
+    end
+    local names = {}
+    for i = 1, #plan do names[i] = tostring(plan[i]) .. (tex[plan[i]] and "" or " (нет картинки)") end
+    trail("подсказка: виджет игры показан (" .. #HINT.nat.ws .. " шт., " .. (both and "на половинах" or "на всё окно") .. "), кнопки " .. table.concat(names, ", "))
+  end)
+  if not ok then
+    trail("подсказка: виджет игры не получился (" .. tostring(err) .. ") — показываю текстом")
+    HINT.nativeHide(); return false
+  end
+  c.nativeFailed = nil
+  HINT.nativePaint()
+  return true
+end
+-- v9.36.0: ОСИ (вращение, движение). Значок составной: W, A, S, D по краям и картинка в
+-- центре. Геймпаду — один стик в центре, клавиатуре — четыре клавиши.
+HINT.paintAxis = function(n, i, g)
+  local key = n.keys[i]
+  -- чётный значок — игрока 2 (так их удваивает nativeShow)
+  local pad = (key and key:find("^Gamepad") ~= nil) or (not key and i % 2 == 0 and CFG.device == "gamepad")
+  local sides = { Top = n.wasd and n.wasd.Top, Left = n.wasd and n.wasd.Left, Bottom = n.wasd and n.wasd.Bottom, Right = n.wasd and n.wasd.Right }
+  local centre = g.GlyphImageCentre
+  if pad then
+    local t = key and n.tex[key]
+    if not valid(t) then t = n.tex["Gamepad_LeftX"] end
+    if not (valid(t) and valid(centre)) then return false end
+    for _, nm in ipairs({ "Top", "Left", "Bottom", "Right" }) do local im = g["GlyphImage" .. nm]; if valid(im) then im:SetVisibility(1) end end
+    centre:SetVisibility(3)
+    centre:SetBrushFromTexture(t, false)
+    return true
+  end
+  for _, nm in ipairs({ "Top", "Left", "Bottom", "Right" }) do
+    if not (valid(sides[nm]) and valid(g["GlyphImage" .. nm])) then return false end
+  end
+  for _, nm in ipairs({ "Top", "Left", "Bottom", "Right" }) do
+    local im = g["GlyphImage" .. nm]
+    im:SetBrushFromTexture(sides[nm], false)
+    im:SetVisibility(3)
+  end
+  if valid(centre) then centre:SetVisibility(1) end
+  return true
+end
+HINT.nativePaint = function()
+  local n = HINT.nat
+  if not n or not valid(n.w) then return end
+  for i, g in ipairs(n.glyphs) do
+    local t = n.keys[i] and n.tex[n.keys[i]]
+    local axis = false
+    if valid(g) then pcall(function() axis = g.IsPossibleExpanded == true end) end
+    local done = false
+    if axis then
+      local ok, r = pcall(HINT.paintAxis, n, i, g); done = ok and r == true
+      if not n.axisLogged then n.axisLogged = true; trail("подсказка: значок-ось, нарисован=" .. tostring(done) .. ", кнопка " .. tostring(n.keys[i])) end
+    end
+    if not done and valid(t) and valid(g) then
+      pcall(function() local im = g.GlyphImageCentre; if valid(im) then im:SetBrushFromTexture(t, false) end end)
+    end
+  end
+end
+HINT.nativeHide = function()
+  local n = HINT.nat
+  if not n then return end
+  HINT.nat = nil
+  for _, m in pairs(n.hidden) do pcall(function() if valid(m) then m:SetVisibility(4) end end) end
+  for _, w in ipairs(n.ws or {}) do pcall(function() if valid(w) then w:RemoveFromParent() end end) end
+end
+HINT.clear = function() HINT.cur = nil; HINT.nativeHide(); HINT.hide() end
+
+HINT.render = function(title, sub)
+  if (title == nil or title == "") and (sub == nil or sub == "") then HINT.hide(); return end
+  local sig = (title or "") .. "|" .. (sub or "")
+  if sig == HINT.sig then return end
+  if not HINT.build() then return end
+  HINT.sig = sig
+  try("hint render", function()
+    local l1, l2 = HINT.lines[1], HINT.lines[2]
+    if title and title ~= "" then
+      l1:SetText(FText(title)); l1:SetColorAndOpacity({ SpecifiedColor = WHITE, ColorUseRule = 0 }); l1:SetVisibility(VIS_VISIBLE_NOHIT)
+    else l1:SetVisibility(VIS_COLLAPSED) end
+    if sub and sub ~= "" then
+      l2:SetText(FText(sub)); l2:SetColorAndOpacity({ SpecifiedColor = GOLD, ColorUseRule = 0 }); l2:SetVisibility(VIS_VISIBLE_NOHIT)
+    else l2:SetVisibility(VIS_COLLAPSED) end
+    HINT.root:SetVisibility(VIS_VISIBLE_NOHIT)
+  end)
+end
+
+local function hintMaps(arr)
+  local out = {}
+  pcall(function() arr:ForEach(function(_, el) pcall(function() out[#out + 1] = el:get().Value:ToString() end) end) end)
+  return out
+end
+local function hintText(ft) local ok, s = pcall(function() return ft:ToString() end); return ok and s or "" end
+local function samePC(a, b) return valid(a) and valid(b) and a:GetAddress() == b:GetAddress() end
+
+-- новая подсказка (или продление той же); src — откуда узнали, who — для какого игрока (1/2/0)
+HINT.show = function(src, text, maps, neg, seconds, who, holdFn)
+  if (text == nil or text == "") and #(maps or {}) == 0 then return end
+  local key = (text or "") .. "|" .. table.concat(maps or {}, ",")
+  local c = HINT.cur
+  if c and c.key == key then
+    c.untilT = math.max(c.untilT, now() + seconds); c.hold = c.hold or holdFn
+    if who and who ~= c.who then c.who = 0 end
+    return
+  end
+  local title, sub = HINT.compose(text, maps, neg)
+  HINT.cur = { key = key, text = text, maps = maps, neg = neg, title = title, sub = sub, untilT = now() + seconds, hardUntil = now() + 30, who = who, hold = holdFn, src = src }
+  trail(string.format("подсказка: показываю (%s, для игрока %s, %.0f с): «%s» | %s", src, tostring(who), seconds, title, sub or "кнопок нет"))
+end
+
+-- обучающие зоны уровня (кэш; заново — раз в 10 с и при смене мира)
+HINT.triggers = function()
+  local wn = S.worldName
+  if wn ~= HINT.trigWorld or S.frames - HINT.trigAt > 600 then
+    HINT.trigWorld, HINT.trigAt = wn, S.frames
+    local list = {}
+    for _, t in ipairs(FindAllOf("KosmosTutorialTrigger") or {}) do if valid(t) then list[#list + 1] = t end end
+    if #list ~= #HINT.trig then trail(string.format("подсказка: обучающих зон на уровне — %d", #list)) end
+    HINT.trig = list
+  end
+  return HINT.trig
+end
+
+local function heroIsPrimary(h)
+  local ok, r = pcall(function() return S.kosmosLib():IsActorPrimaryCharacter(h, h) end)
+  if ok and type(r) == "boolean" then return r end
+  return h == S.p1
+end
+local function typeFits(t, h)
+  if t == 0 or t == nil then return true end
+  local prim = heroIsPrimary(h)
+  if t == 1 or t == 3 then return prim end
+  return not prim
+end
+
+HINT.scanTriggers = function()
+  local heroes = { { S.p1, 1 }, { S.buddy, 2 } }
+  for _, t in ipairs(HINT.triggers()) do
+    if valid(t) then
+      local k = t:GetAddress()
+      local st = HINT.tst[k]
+      if not st then st = { trig = nil, inside = {}, enter = {}, forced = false }; HINT.tst[k] = st end
+      local trig, en = false, true
+      pcall(function() trig = t.bHasBeenTriggered == true end)
+      pcall(function() en = t.mEnabled ~= false end)
+      local ty = 0; pcall(function() ty = tonumber(t.TutorialUserType) or 0 end)
+      local spOnly = false; pcall(function() spOnly = t.bSinglePlayerOnly == true end)
+      -- кто стоит в зоне
+      for _, hp in ipairs(heroes) do
+        local h, who = hp[1], hp[2]
+        local inside = false
+        if valid(h) then pcall(function() inside = t:IsOverlappingActor(h) == true end) end
+        if inside and not st.inside[who] then
+          st.enter[who] = now()
+          trail(string.format("подсказка: игрок %d (%s) вошёл в обучающую зону %s: тип=%s, только одиночная=%s, включена=%s, уже показана=%s, текст «%s», кнопки [%s]",
+            who, heroName(h), t:GetFName():ToString(), HINT_TYPES[ty] or tostring(ty), tostring(spOnly), tostring(en), tostring(trig),
+            hintText(t.TextTutorial), table.concat(hintMaps(t.ButtonMappings), ",")))
+        end
+        st.inside[who] = inside
+      end
+      -- игра включила обучение этой зоны
+      if st.trig == false and trig then
+        local pl = nil; pcall(function() pl = t.Player end)
+        local who = (samePC(pl, S.p1) and 1) or (samePC(pl, S.buddy) and 2) or 0
+        local to, ign = 6, false
+        pcall(function() to = tonumber(t.fTimeout) or 6 end); pcall(function() ign = t.bIgnoreTimeOut == true end)
+        local neg = false; pcall(function() neg = t.bIsKeyButtonNegativeValue == true end)
+        local stopOnExit = false; pcall(function() stopOnExit = t.bStopTutorialOnEndOverlap == true end)
+        trail(string.format("подсказка: игра включила обучение зоны %s (игрок %d, ожидание %.1f с, без таймаута=%s)", t:GetFName():ToString(), who, to, tostring(ign)))
+        local tt = t
+        HINT.show("зона", hintText(t.TextTutorial), hintMaps(t.ButtonMappings), neg, (ign and 25) or math.max(4, to), who,
+          function()
+            local still = false; pcall(function() still = tt.bHasBeenTriggered == true end)
+            if not still then return false end
+            if stopOnExit then
+              local any = false
+              for _, hp in ipairs(heroes) do if valid(hp[1]) then pcall(function() any = any or tt:IsOverlappingActor(hp[1]) == true end) end end
+              return any
+            end
+            return nil
+          end)
+      elseif st.trig == true and not trig and HINT.cur and HINT.cur.src == "зона" then
+        trail(string.format("подсказка: игра сбросила зону %s", t:GetFName():ToString()))
+      end
+      st.trig = trig
+      -- игра зону не включила, хотя герой стоит в ней дольше положенного:
+      -- показываем сами (один раз за запуск; зоны «только для одиночной» — нет)
+      local useVol = true; pcall(function() useVol = t.bShouldUseTriggerVolume ~= false end)
+      if not trig and en and useVol and not spOnly and not st.forced then
+        local wait = 0
+        pcall(function() wait = (tonumber(t.fTimeTillTrigger) or 0) + (tonumber(t.DelayBeforeTriggering) or 0) end)
+        for _, hp in ipairs(heroes) do
+          local h, who = hp[1], hp[2]
+          if st.inside[who] and st.enter[who] and now() - st.enter[who] > wait + 1.5 and typeFits(ty, h) then
+            st.forced = true
+            local to = 6; pcall(function() to = tonumber(t.fTimeout) or 6 end)
+            local neg = false; pcall(function() neg = t.bIsKeyButtonNegativeValue == true end)
+            trail(string.format("подсказка: игра не включила зону %s для игрока %d — показываю сам", t:GetFName():ToString(), who))
+            local tt, hh = t, h
+            HINT.show("зона (сам)", hintText(t.TextTutorial), hintMaps(t.ButtonMappings), neg, math.max(5, to), who,
+              function() local any = false; pcall(function() any = tt:IsOverlappingActor(hh) == true end); return any or nil end)
+            break
+          end
+        end
+      end
+    end
+  end
+end
+
+-- виджеты обучения игры: для разбора пишем их состояние, новую подсказку показываем
+HINT.scanWidgets = function()
+  HINT.onScreen = nil
+  for _, w in ipairs(FindAllOf("KosmosTutorialHUDWidget") or {}) do
+    if valid(w) and not HINT.natOwn(w) then
+      local inVp, vis, fin, op = false, -1, false, 1
+      pcall(function() inVp = w:IsInViewport() == true end)
+      pcall(function() vis = tonumber(w:GetVisibility()) or -1 end)
+      pcall(function() fin = w.bIsFinished == true end)
+      pcall(function() op = tonumber(w.RenderOpacity) or 1 end)
+      local text = hintText(w.TutorialText)
+      local maps = hintMaps(w.ButtonMappings)
+      local owner = nil; pcall(function() owner = w:GetOwningPlayer() end)
+      local who = (samePC(owner, S.pc1) and 1) or (samePC(owner, S.pc2) and 2) or 0
+      local active = inVp and not fin and (vis == 0 or vis == 3 or vis == 4) and op > 0.05 and (text ~= "" or #maps > 0)
+      local k = w:GetAddress()
+      local sig = string.format("%d|%s|%d|%s|%.1f|%s|%s", who, tostring(inVp), vis, tostring(fin), op, text, table.concat(maps, ","))
+      local prev = HINT.wst[k]
+      if prev ~= sig then
+        HINT.wst[k] = sig
+        trail(string.format("подсказка игры: виджет игрока %d, в окне=%s, видимость=%d, закончен=%s, прозрачность=%.2f, текст «%s», кнопки [%s]",
+          who, tostring(inVp), vis, tostring(fin), op, text, table.concat(maps, ",")))
+        if active then
+          local t2, ign, neg = 6, false, false
+          pcall(function() t2 = tonumber(w.TimeToShow) or 6 end); pcall(function() ign = w.ShouldIgnoreTimeout == true end)
+          pcall(function() neg = w.IsNegativeValue == true end)
+          local ww = w
+          HINT.show("виджет", text, maps, neg, ign and 25 or math.max(4, t2), who,
+            function()
+              local a = false
+              pcall(function() a = ww:IsInViewport() == true and ww.bIsFinished ~= true and (tonumber(ww.RenderOpacity) or 1) > 0.05 end)
+              return a
+            end)
+        end
+      end
+      -- своя подсказка игры видна на экране: тогда мод показывает только кнопки
+      -- стандартную подсказку прячем, пока на экране двойная
+      if active and HINT.nat and valid(HINT.nat.w) then
+        pcall(function() local m = w.Message; if valid(m) then m:SetVisibility(1); HINT.nat.hidden[k] = m end end)
+      end
+      if active then
+        local seen = (who == 1) or (who == 2 and S.split)
+        if seen then HINT.onScreen = HINT.onScreen or {}; HINT.onScreen[text .. "|" .. table.concat(maps, ",")] = true end
+      end
+    end
+  end
+end
+
+HINT.tick = function()
+  if S.frames % 10 == 4 then
+    pcall(HINT.scanWidgets)
+    pcall(HINT.scanTriggers)
+  end
+  local c = HINT.cur
+  if not c then HINT.nativeHide(); HINT.hide(); return end
+  local t = now()
+  if c.hold and S.frames % 10 == 4 then
+    -- false — игра подсказку убрала: убираем и мы; true — ещё идёт: держим (не дольше 30 с)
+    local okh, h = pcall(c.hold)
+    if okh and h == false then c.untilT = math.min(c.untilT, t + 0.5); c.hold = nil
+    elseif okh and h == true then c.untilT = math.max(c.untilT, math.min(t + 1, c.hardUntil)) end
+  end
+  if t > c.untilT or t > c.hardUntil then
+    trail("подсказка: убрал «" .. (c.title or "") .. "»")
+    HINT.clear(); return
+  end
+  if S.menuUp() then HINT.nativeHide(); HINT.hide(); return end
+  if HINT.nativeShow(c) then
+    HINT.hide()
+    if S.frames % 10 == 5 then HINT.nativePaint() end
+    return
+  end
+  local title = c.title
+  if HINT.onScreen and HINT.onScreen[c.key] then title = nil end   -- текст игры и так виден
+  HINT.render(title, c.sub)
+end
+return HINT
+end)()
+
+------------------------------------------------------------------ F9 — страница «Кооператив» в меню игры
+S.visMenu = function(cn)
+  for _, m in ipairs(FindAllOf(cn) or {}) do
+    local ok, v = pcall(function() return m:IsVisible() end)
+    if valid(m) and ok and v then return m end
+  end
+end
+S.gamePause = function(on)
+  return pcall(function()
+    StaticFindObject("/Script/Kosmos.Default__KosmosBlueprintFunctionLibrary"):TryPauseGame(S.pc1, false, on and true or false)
+  end)
+end
+-- страница уже вставлена в видимое меню?
+S.pageReady = function(m)
+  return valid(PM.widget) and valid(m) and wid(PM.widget) == wid(m) and valid(PM.coopBtn)
+end
+S.openCoopPage = function()
+  if not valid(S.pc1) then S.pc1 = findPC1() end
+  if S.capture then return end
+  local m = S.visMenu("PauseMenuWidget_C") or S.visMenu("MainMenuWidget_C")
+  if m then
+    if S.pageReady(m) and PM.page then
+      -- второе нажатие — закрыть страницу (и паузу, если открыли её мы)
+      showPage(nil)
+      if S.f9Paused then S.f9Paused = nil; S.gamePause(false) end
+      return
+    end
+    S.pageWant = S.frames
+    return
+  end
+  if not (valid(S.pc1) and isHero(S.pc1.Pawn)) then return end
+  local ok, err = S.gamePause(true)
+  if not ok then log("F9: паузу открыть не удалось: %s", tostring(err)); toast("Откройте меню паузы: пункт «Кооператив»"); return end
+  S.pageWant, S.f9Paused = S.frames, true
+end
+S.pageTick = function()
+  if not S.pageWant then return end
+  if S.frames - S.pageWant > 180 then
+    S.pageWant, S.f9Paused = nil, nil
+    log("F9: меню паузы не появилось")
+    toast("Откройте меню паузы: пункт «Кооператив»")
+    return
+  end
+  if S.frames % 5 ~= 0 then return end
+  local m = S.visMenu("PauseMenuWidget_C") or S.visMenu("MainMenuWidget_C")
+  if m and S.pageReady(m) then S.pageWant = nil; showPage("coop") end
+end
+
+------------------------------------------------------------------ перезагрузка без перезапуска игры
+-- v9.18.0: мод LN3Reload (Ctrl+F10) просит подготовиться, мы выключаем
+-- кооператив (настройку не трогаем — после перезагрузки он возобновится сам),
+-- ждём отложенные действия, убираем свои окна и кнопки и отвечаем «готов».
+S.shGet = function(n) local ok, v = pcall(function() return ModRef:GetSharedVariable(n) end); return ok and v or nil end
+S.shSet = function(n, v) pcall(function() ModRef:SetSharedVariable(n, v) end) end
+S.reloadTick = function()
+  if S.frozenAt then
+    -- свернулись и ждём перезагрузки; если её так и нет — работаем дальше
+    if S.frames - S.frozenAt < 900 then return true end
+    S.frozenAt = nil; S.shSet("LN3Couch_reload", "")
+    if CFG.coop_enabled then S.resumeCoop = true end
+    log("перезагрузка не состоялась — продолжаю")
+  end
+  if S.frames % 30 == 0 then S.shSet("LN3Couch_beat", os.time()) end
+  local r = S.reload
+  if not r then
+    if S.frames % 15 ~= 0 or S.shGet("LN3Couch_reload") ~= "ask" then return false end
+    if S.boost or S.handsFree or S.localSwap or S.pendingKill then S.shSet("LN3Couch_reload", "busy"); return false end
+    S.shSet("LN3Couch_reload", "prep")
+    log("перезагрузка мода: сворачиваю кооператив")
+    S.reload = { at = S.frames, wasCoop = S.coop }
+    S.menuOpen, S.capture, S.detect, S.detectPending = false, nil, nil, false
+    pcall(S.HINT.clear)
+    if S.coop then
+      if S.outMail.mode and S.outMail.mode ~= 0 then pcall(S.outMail.set, 0) end
+      try("reload coop off", setCoop, false)
+      pcall(function() S.twcRelease() end)
+    end
+    S.resumeCoop = false
+    return false
+  end
+  S.resumeCoop = false
+  if S.coop then
+    r.offAt = nil
+    if S.frames - r.at > 600 then
+      S.reload = nil; S.shSet("LN3Couch_reload", "busy")
+      log("перезагрузка мода: кооператив не выключился — отменяю")
+    end
+    return false
+  end
+  r.offAt = r.offAt or S.frames
+  if S.frames - r.offAt < 150 then return false end   -- дождаться отложенных действий (до 1,5 с)
+  S.reload = nil
+  pcall(function() if PM.page then showPage(nil) end end)
+  for _, pg in pairs(PM.pages or {}) do for _, e in ipairs(pg) do pcall(function() if valid(e.btn) then e.btn:RemoveFromParent() end end) end end
+  pcall(function() if valid(PM.coopBtn) then PM.coopBtn:RemoveFromParent() end end)
+  pcall(function() if valid(UI.root) then UI.root:RemoveFromParent() end end)
+  pcall(function() if valid(S.HINT.root) then S.HINT.root:RemoveFromParent() end end)
+  pcall(S.NUI.drop)
+  pcall(S.wwMute)   -- кооператив уже выключен: вернуть вибрацию игры
+  S.frozenAt = S.frames
+  trail("перезагрузка мода: готов")
+  S.shSet("LN3Couch_reload", "ready")
+  return true
+end
+
+-- v9.41.0: ВИБРАЦИЯ ГЕРОЯ ИГРОКА 2. Толчок через контроллер игрока 2 до его геймпада доходит
+-- (проверено F7). Даём его на события героя: приземление, прыжок, действия, смерть.
+-- rumble_p2 = false — выключить, rumble_scale — сила (1 — обычная).
+S.rb = { uuid = 0, log = {} }
+S.rumbleP2 = function(power, secs, why)
+  local R = S.rb
+  power = math.max(0, math.min(1, power * (tonumber(CFG.rumble_scale) or 1)))
+  if power <= 0 or not valid(S.pc2) then return end
+  -- не чаще раза в ~0,08 с, более сильный толчок важнее
+  if R.at and S.frames - R.at < 5 and power <= (R.power or 0) then return end
+  R.at, R.power = S.frames, power
+  R.uuid = (R.uuid + 1) % 16
+  local ok, err = pcall(function()
+    S.pc2:PlayDynamicForceFeedback(power, secs, true, true, true, true, 0,
+      { Linkage = -1, UUID = 73600 + R.uuid, ExecutionFunction = FName("None"), CallbackTarget = S.pc2 })
+  end)
+  if not ok then R.off = true; trail("вибрация игрока 2: ошибка " .. tostring(err) .. " — выключаю"); return end
+  R.log[why] = (R.log[why] or 0) + 1
+  if R.log[why] <= 10 then trail(string.format("вибрация игрока 2: %s (сила %.2f, %.2f с)", why, power, secs)) end
+end
+S.RB_ANIM = { { "Death", 1.0, 0.6 }, { "Grabbed", 1.0, 0.5 }, { "Caught", 1.0, 0.5 }, { "Hatch", 0.5, 0.35 }, { "Boost", 0.4, 0.25 } }
+-- v9.44.0: удары и прочее игра проводит «способностями» (GA_Wrench_Attack_C…), без анимации,
+-- которую видит мод. Смотрим, какая способность героя игрока 2 только что началась.
+-- v9.48.0: начало способности — это лишь нажатие R1/R2, оно бывает и вхолостую. Толчок даём за
+-- РЕЗУЛЬТАТ (S.rumbleResult), а способности только пишем в журнал.
+S.RB_GA = { { "PullObject", 0.35, 0.25 }, { "Damage", 0.8, 0.3 } }
+S.rumbleAbility = function(h)
+  local R = S.rb
+  if not R.gaAt or S.frames - R.gaAt > 120 then
+    R.gaAt, R.ga = S.frames, {}
+    for _, ga in ipairs(FindAllOf("GameplayAbility") or {}) do
+      pcall(function()
+        if not valid(ga) then return end
+        local own = nil; pcall(function() own = ga:GetOwningActorFromActorInfo() end)
+        local cp = nil; pcall(function() cp = ga.CurrentPlayer end)
+        local me = h:GetAddress()
+        if (valid(own) and own:GetAddress() == me) or (valid(cp) and cp:GetAddress() == me) then R.ga[#R.ga + 1] = { ga = ga, name = cname(ga), was = false } end
+      end)
+    end
+  end
+  for _, e in ipairs(R.ga or {}) do
+    local act = false
+    pcall(function() act = valid(e.ga) and e.ga.bIsActive == true end)
+    if act and not e.was then
+      if not R.gaSeen then R.gaSeen = {} end
+      if not R.gaSeen[e.name] then R.gaSeen[e.name] = true; trail("вибрация игрока 2: способность " .. e.name) end
+      e.from = S.frames
+      for _, g in ipairs(S.RB_GA) do
+        if e.name:find(g[1], 1, true) then S.rumbleP2(g[2], g[3], e.name); break end
+      end
+    end
+    if act and e.name:find("Throw", 1, true) then R.throwAt = S.frames end
+    e.was = act
+  end
+end
+-- v9.46.0: АВТОПРИЦЕЛ. Мишень лука игра выбирает сама (AKosmosBow.Target). Захватил новую —
+-- короткий толчок (rumble_aim = false — выключить).
+S.rumbleAim = function(h)
+  local R = S.rb
+  if CFG.rumble_aim == false then return end
+  if not valid(R.bow) or not R.bowAt or S.frames - R.bowAt > 180 then
+    R.bowAt, R.bow = S.frames, nil
+    for _, b in ipairs(FindAllOf("BP_Bow_C") or {}) do
+      pcall(function()
+        if valid(b) and valid(b.Character) and b.Character:GetAddress() == h:GetAddress() then R.bow = b end
+      end)
+    end
+  end
+  if not valid(R.bow) then R.tgt = nil; return end
+  local out = false
+  pcall(function() out = R.bow.bHidden == false end)
+  if not out then R.tgt = nil; return end
+  local t = nil
+  local ok, err = pcall(function() t = R.bow.Target:Get() end)
+  if not ok then
+    ok, err = pcall(function() t = R.bow.Target:get() end)
+    if not ok then
+      if not R.aimErr then R.aimErr = true; trail("вибрация игрока 2: мишень лука не читается — " .. tostring(err)) end
+      return
+    end
+  end
+  local id = nil
+  if valid(t) then pcall(function() id = t:GetAddress() end) end
+  if id ~= R.tgt then
+    -- новая мишень (а не потеря прежней); одна и та же чаще раза в ~0,5 с не считается
+    if id and (id ~= R.tgtLast or S.frames - (R.tgtAt or -1000) > 30) and S.frames - (R.tgtAt or -1000) > 8 then
+      R.tgtLast, R.tgtAt = id, S.frames
+      S.rumbleP2(0.35, 0.08, "автоприцел: захват мишени")
+    end
+    R.tgt = id
+  end
+end
+-- v9.48.0: толчок за результат: попал ключом (bIsHit), выстрелил (лук перезаряжается), взял,
+-- бросил или положил предмет.
+S.rumbleResult = function(h)
+  local R = S.rb
+  local me = h:GetAddress()
+  if R.wrHero ~= me or not R.wrAt or S.frames - R.wrAt > 180 then
+    if R.wrHero ~= me then R.hit, R.reload, R.item, R.itemInit = nil, nil, nil, nil end
+    R.wrAt, R.wrHero, R.wrench = S.frames, me, nil
+    for _, w in ipairs(FindAllOf("BP_Wrench_C") or {}) do
+      pcall(function()
+        if not valid(w) then return end
+        local o = w.Holder
+        if not valid(o) then o = w:GetOwner() end
+        if valid(o) and o:GetAddress() == me then R.wrench = w end
+      end)
+    end
+  end
+  if valid(R.wrench) then
+    local hit = false
+    pcall(function() hit = R.wrench.bIsHit == true end)
+    if hit and R.hit == false then S.rumbleP2(0.75, 0.2, "удар ключом: попал") end
+    R.hit = hit
+  end
+  if valid(R.bow) then
+    local rl = false
+    pcall(function() rl = R.bow.bIsReloading == true or R.bow.IsReloading == true end)
+    if rl and R.reload == false then S.rumbleP2(0.6, 0.18, "выстрел из лука") end
+    R.reload = rl
+  end
+  if S.frames % 4 == 0 then
+    local it = heldItem()
+    local id = nil
+    if valid(it) then pcall(function() id = it:GetAddress() end) end
+    if R.itemInit and id ~= R.item then
+      if id then S.rumbleP2(0.3, 0.12, "взял предмет")
+      elseif R.throwAt and S.frames - R.throwAt < 40 then S.rumbleP2(0.5, 0.18, "бросил предмет")
+      else S.rumbleP2(0.2, 0.1, "положил предмет") end
+    end
+    R.item, R.itemInit = id, true
+  end
+end
+-- v9.47.0: ОТКРЫВАНИЕ И ПЕРЕТАСКИВАНИЕ. У героя есть «захваты» (тянуть/толкать, взаимодействие с
+-- дверью/воротом, рычаг); состояние 3 (Grabbing) — держит. Толчок при захвате, лёгкая дрожь,
+-- пока предмет движется. rumble_grab = false — выключить.
+S.RB_GRAB = { { "KosmosDragInterface", 0.4, 0.15, "перетаскивание" },
+  { "KosmosInteractInterface", 0.35, 0.12, "взаимодействие" }, { "KosmosLeverGrabInterface", 0.4, 0.15, "рычаг" } }
+S.rumbleMoved = function(obj)
+  -- насколько сдвинулся предмет: поле читаем только у тех классов, где оно точно есть
+  local R = S.rb
+  if not R.mv then
+    R.mv = {}
+    for _, m in ipairs({ { "KosmosDoor", "DoorAngle", 0.4 }, { "KosmosCrank", "Progress", 0.002 }, { "KosmosLargeLever", "LocalProgress", 0.005 } }) do
+      local c = StaticFindObject("/Script/Kosmos." .. m[1])
+      if valid(c) then R.mv[#R.mv + 1] = { c, m[2], m[3] } else trail("вибрация игрока 2: нет класса " .. m[1]) end
+    end
+  end
+  for _, m in ipairs(R.mv) do
+    if obj:IsA(m[1]) then return tonumber(obj[m[2]]), m[3] end
+  end
+  return nil
+end
+S.rumbleGrab = function(h)
+  local R = S.rb
+  if CFG.rumble_grab == false then return end
+  local me = h:GetAddress()
+  if not R.gr or R.grHero ~= me or S.frames - R.grAt > 600 then
+    R.grAt, R.grHero, R.gr = S.frames, me, {}
+    for _, k in ipairs(S.RB_GRAB) do
+      for _, c in ipairs(FindAllOf(k[1]) or {}) do
+        pcall(function()
+          if valid(c) and valid(c.mControlledPawn) and c.mControlledPawn:GetAddress() == me then
+            R.gr[#R.gr + 1] = { c = c, k = k, st = -1 }
+          end
+        end)
+      end
+    end
+    if R.grN ~= #R.gr then R.grN = #R.gr; trail("вибрация игрока 2: захватов героя найдено " .. #R.gr) end
+  end
+  for _, e in ipairs(R.gr) do
+    local st = 0
+    pcall(function() if valid(e.c) then st = tonumber(e.c.mGrabbingState) or 0 end end)
+    local held = st == 3   -- держит
+    if held and e.st == 0 then
+      S.rumbleP2(e.k[2], e.k[3], e.k[4] .. ": взялся")
+      e.val, e.seen = nil, nil
+    elseif held and e.st > 0 then
+      local power = 0
+      if e.k[1] == "KosmosDragInterface" then
+        local v = 0
+        pcall(function() local q = h:GetVelocity(); v = math.sqrt(q.X * q.X + q.Y * q.Y) end)
+        if v > 15 then power = 0.15 + math.min(0.15, v / 1000) end
+      elseif e.k[1] == "KosmosInteractInterface" then
+        pcall(function()
+          local o = e.c:GetCurrentInteractable()
+          if not valid(o) then return end
+          if not e.seen then
+            e.seen = true
+            local n = cname(o)
+            R.grSeen = R.grSeen or {}
+            if not R.grSeen[n] then R.grSeen[n] = true; trail("вибрация игрока 2: взаимодействие с " .. n) end
+          end
+          local val, step = S.rumbleMoved(o)
+          if val and e.val and math.abs(val - e.val) > step then power = 0.25 end
+          e.val = val
+        end)
+      end
+      if power > 0 and S.frames - (e.at or -1000) >= 8 then
+        e.at = S.frames
+        S.rumbleP2(power, 0.18, e.k[4] .. ": движется")
+      end
+    end
+    e.st = held and st or 0
+  end
+end
+S.rumbleTick = function()
+  local R = S.rb
+  if R.off or CFG.rumble_p2 == false or not (S.coop and S.real and CFG.device == "gamepad") then R.mode = nil; return end
+  if S.menuUp and S.menuUp() then R.mode = nil; return end
+  if S.frames % 2 ~= 0 then return end
+  local h = S.buddy
+  if not (valid(h) and valid(S.pc2)) then R.mode = nil; return end
+  -- падение и прыжок
+  local mode, vz = nil, 0
+  pcall(function() mode = tonumber(h.CharacterMovement.MovementMode); vz = h:GetVelocity().Z end)
+  if mode ~= nil then
+    if mode == 3 then
+      -- v9.49.0: сам прыжок не вибрирует (просьба игрока) — только приземление
+      R.minVz = math.min(R.minVz or 0, vz)
+    elseif R.mode == 3 then
+      local hit = -(R.minVz or 0)
+      if hit > 350 then
+        local k = math.min(1, (hit - 300) / 900)
+        S.rumbleP2(0.25 + 0.75 * k, 0.12 + 0.2 * k, "приземление")
+      end
+      R.minVz = 0
+    end
+    R.mode = mode
+  end
+  -- способности (удар ключом, выстрел и т.п.)
+  if S.frames % 4 == 0 then pcall(S.rumbleAbility, h); pcall(S.rumbleAim, h); pcall(S.rumbleGrab, h) end
+  local okr, er = pcall(S.rumbleResult, h)
+  if not okr and not R.resErr then R.resErr = true; trail("вибрация игрока 2: результат — ошибка " .. tostring(er)) end
+  -- действия: имя анимации уже прочитал мод (раз в 5 тактов)
+  local a = S.animCur and S.animCur[cname(h)] or nil
+  if a ~= R.anim then
+    R.anim = a
+    if a then
+      for _, e in ipairs(S.RB_ANIM) do
+        if a:find(e[1], 1, true) then S.rumbleP2(e[2], e[3], e[1]); break end
+      end
+    end
+  end
+end
+-- v9.42.0: РОДНАЯ ВИБРАЦИЯ. Её шлёт Wwise по событиям героя игрока 1 (например, выстрел из
+-- лука), а геймпад у игрока 2. На время кооператива переводим состояние Wwise
+-- ControllerVibration в Off: молчит только вибрация звуковой системы, настройки игры не
+-- меняются. mute_native_vibration = false — не трогать.
+S.ww = { on = false, at = -1000 }
+S.wwState = function(name)
+  local ok, err = pcall(function()
+    StaticFindObject("/Script/AkAudio.Default__AkGameplayStatics"):SetState(nil, FName("ControllerVibration"), FName(name))
+  end)
+  return ok, err
+end
+S.wwMute = function()
+  local W = S.ww
+  local want = S.coop and CFG.device == "gamepad" and CFG.gamepad_goes_to_player2 and CFG.rumble_p2 ~= false
+    and CFG.mute_native_vibration ~= false and valid(S.pc2)
+  if want then
+    -- игра может вернуть состояние сама (загрузка уровня, настройки) — повторяем раз в ~5 с
+    if W.on and S.frames - W.at < 300 then return end
+    if W.off then return end
+    if not W.logged then trail("вибрация игры: выключаю на время кооператива (ControllerVibration = Off)") end
+    W.at = S.frames
+    local ok, err = S.wwState("Off")
+    if not ok then W.off = true; trail("вибрация игры: выключить не удалось — " .. tostring(err)); return end
+    if not W.logged then W.logged = true; trail("вибрация игры: выключена") end
+    W.on = true
+  elseif W.on then
+    W.on = false
+    -- вернуть, если у игрока вибрация включена в настройках игры
+    local set = true
+    pcall(function()
+      local us = StaticFindObject("/Script/Engine.Default__GameUserSettings"):GetGameUserSettings()
+      if valid(us) then set = us:GetControllerVibration() ~= false end
+    end)
+    local ok = S.wwState(set and "On" or "Off")
+    trail("вибрация игры: вернул " .. (set and "On" or "Off") .. (ok and "" or " (не вышло)"))
+  end
+end
+-- v9.33.0 (разбор): управление после смены ракурса. Игрок держит стик, а герой идёт
+-- не туда относительно своей камеры — пишем углы (не чаще раза в 3 с на игрока)
+S.ctlTr = { [1] = { bad = 0, at = -1000 }, [2] = { bad = 0, at = -1000 } }
+S.ctlTrace = function()
+  if not S.coop or S.frames % 6 ~= 2 then return end
+  for i, h in ipairs({ S.p1, S.buddy }) do
+    local t = S.ctlTr[i]
+    if valid(h) then pcall(function()
+      local pc = (i == 2 and S.split and valid(S.pc2)) and S.pc2 or S.pc1
+      local cam = pc.PlayerCameraManager:GetCameraRotation().Yaw
+      -- насколько камера повернулась с прошлой проверки
+      local turn = t.cam and math.abs(((cam - t.cam + 180) % 360) - 180) or 0
+      t.cam = cam
+      if turn > 40 then t.flipAt, t.flip = S.frames, turn end
+      local v = h:GetVelocity()
+      local rx, ry = 0, 0
+      if i == 2 then
+        local f2, r2 = readP2()
+        rx, ry = r2 or 0, f2 or 0
+      else
+        ry = (isDown(S.pc1, "W") and 1 or 0) - (isDown(S.pc1, "S") and 1 or 0)
+        rx = (isDown(S.pc1, "D") and 1 or 0) - (isDown(S.pc1, "A") and 1 or 0)
+      end
+      -- на лестницах, уступах и верёвках направление задаёт не камера
+      local mode = 0; pcall(function() mode = h.CharacterMovement.MovementMode end)
+      if mode ~= 1 then t.bad = 0; return end
+      local spd = math.sqrt(v.X * v.X + v.Y * v.Y)
+      if math.sqrt(rx * rx + ry * ry) < 0.5 or spd < 100 then t.bad = 0; return end
+      local want = cam + math.deg(math.atan(rx, ry))
+      local go = math.deg(math.atan(v.Y, v.X))
+      local diff = ((go - want + 180) % 360) - 180
+      if math.abs(diff) < 60 then t.bad = 0; return end
+      t.bad = t.bad + 1
+      if t.bad < 4 or S.frames - t.at < 180 then return end
+      t.at = S.frames
+      local own = -1; pcall(function() own = (i == 2 and S.pc2 or S.pc1):GetControlRotation().Yaw end)
+      local tgt = "?"; pcall(function() tgt = S.pc1:GetViewTarget():GetClass():GetFName():ToString() end)
+      trail(string.format("управление: игрок %d идёт не туда: ввод (%.2f,%.2f), камера %.0f°, контроллер %.0f°, движение %.0f°, расхождение %.0f°; ракурс сменился %s; экран %s, комната 2 %s, особый план 2 %s",
+        i, rx, ry, cam, own, go, diff,
+        t.flipAt and string.format("%.1f с назад на %.0f°", (S.frames - t.flipAt) / 60, t.flip) or "давно",
+        S.split and "разделён" or "общий",
+        valid(RC.cur) and RC.cur:GetFName():ToString() or "нет", tostring(valid(S.cam2External))))
+    end) end
+  end
+end
+-- v9.20.0: что сейчас на экране — для помощника двух мониторов
+-- (LN3TwoMonitors/LN3Screens): off, split p1first|p2first, shared, menu,
+-- mirror — кооператив включён, но приостановлен (загрузка уровня, ролик)
+-- v9.37.0: ПОДМЕНЮ ПАУЗЫ. В «Настройках» само меню паузы скрыто, и мод считал, что меню
+-- закрыто: окно снова растягивалось на два экрана. Меню держим, пока игра на паузе.
+S.menuUp = function()
+  if lastPauseOpen() then S.menuHold = true; return true end
+  if not S.menuHold then return false end
+  if S.menuAt and S.frames - S.menuAt < 6 then return S.menuHold end
+  S.menuAt = S.frames
+  local paused = nil
+  pcall(function()
+    if not valid(S.pauseSub) then S.pauseSub = FindFirstOf("KosmosPauseManagementSubsystem") end
+    if valid(S.pauseSub) then paused = S.pauseSub:GetIsLocallyPaused() == true or S.pauseSub:GetIsPaused() == true end
+  end)
+  if paused == nil then
+    -- подсистему не нашли — смотрим на видимость настроек
+    paused = false
+    for _, cn in ipairs({ "KosmosUISettingsWidget", "SettingsMenuWidget_C" }) do
+      for _, m in ipairs(FindAllOf(cn) or {}) do
+        local ok, v = pcall(function() return m:IsVisible() end)
+        if valid(m) and ok and v then paused = true end
+      end
+    end
+  end
+  S.menuHold = paused
+  return paused
+end
+S.screenTick = function()
+  if S.frames % 6 ~= 0 then return end
+  local st = "off"
+  if S.coop then
+    if S.menuUp() or (S.menuOpen and S.NUI.off) then st = "menu"
+    elseif S.split then st = (S.p2Geo == true and S.outMail.ready()) and "split p2first" or "split p1first"
+    else st = "shared" end
+  elseif S.coopWanted() and S.worldName and not S.worldName:find("/Frontend/", 1, true) then st = "mirror"
+  end
+  if st == S.screenState then return end
+  local f = io.open("ue4ss/Mods/LN3Couch/split_state.txt", "wb")
+  if not f then return end
+  f:write(st); f:close()
+  S.screenState = st
+end
+
 ------------------------------------------------------------------ главный цикл
 local function Tick()
   TICKS = TICKS + 1
   S.frames = S.frames + 1
+  try("twoMonTick", S.twoMonTick)
+  try("screenTick", S.screenTick)
+  try("ctlTrace", S.ctlTrace)
+  try("rumbleTick", S.rumbleTick)
+  if S.frames % 10 == 6 then try("wwMute", S.wwMute) end
+  do local okR, stop = pcall(S.reloadTick); if okR and stop then return end end
   if S.handsFree then pcall(S.handsFreeTick) end
   -- первые 10 с после загрузки уровня — отметки шагов (если игра упадёт,
   -- последняя отметка в trail.txt покажет, на каком шаге)
@@ -7463,7 +8859,10 @@ local function Tick()
   if crumb then trail("шаг: меню паузы") end
   if S.detectPending and not lastPauseOpen() then S.detectPending = false; try("startDetect", startDetect) end
   if S.detect then try("detectTick", detectTick) end
+  try("padDiag", S.padDiag)
+  if S.coop then try("padWatch", S.padWatch) end
   try("pauseTick", pauseTick)
+  try("pageTick", S.pageTick)
   try("uiDump", S.uiDumpTick)
   if S.coop then
     if not S.evCam.cmdOk then pcall(S.evCam.hookCmds) end
@@ -7473,6 +8872,7 @@ local function Tick()
   if S.frames % 60 == 45 then try("words", S.harvestWords) end
   if not S.menuOpen then try("captureTick", captureTick) end
   if S.menuOpen then
+    if S.HINT.nat then pcall(S.HINT.nativeHide) end
     if not valid(S.pc1) then S.pc1 = findPC1() end
     if valid(S.pc1) then try("menuInput", menuInput) end
     if S.coop then return end
@@ -7549,6 +8949,9 @@ local function Tick()
       end
     end)
   end
+  -- подсказки и обучение для двоих (v9.16.0)
+  if S.coop and CFG.hints ~= "off" then try("hintTick", S.HINT.tick)
+  elseif S.HINT.cur or S.HINT.nat or S.HINT.sig ~= "hidden" then S.HINT.clear() end
   if not S.coop then return end
   if not (valid(S.pc1) and valid(S.p1) and valid(S.buddy) and buddyOwned()) then
     S.lostFrames = (S.lostFrames or 0) + 1
@@ -7641,10 +9044,81 @@ local function Tick()
   if valid(S.pc2) then updateCam2() end
 end
 
+-- v9.21.0: замер скорости в кооперативе — раз в ~10 с в trail.txt («скорость: …»):
+-- кадры игры и сколько времени занимает сам мод
+-- v9.23.0: один раз за запуск, через ~20 с кооператива, 10 с измеряем, какие строки
+-- main.lua занимают время (обращения к игре считаются на строке, где они сделаны)
+S.profTick = function()
+  local W = S.prof
+  if not W then W = { wait = 0, n = 0, t = {}, worst = 0, wt = nil }; S.prof = W end
+  if W.done or not (debug and debug.sethook) then try("Tick", Tick); return end
+  if not S.coop then W.wait = 0; try("Tick", Tick); return end
+  W.wait = W.wait + 1
+  if W.wait < 1200 then try("Tick", Tick); return end
+  local cur, last, at, clock = {}, nil, os.clock(), os.clock
+  debug.sethook(function(_, line)
+    local now_ = clock()
+    if last then cur[last] = (cur[last] or 0) + (now_ - at) end
+    last, at = line, clock()
+  end, "l")
+  local t0 = clock()
+  local ok, err = pcall(Tick)
+  debug.sethook()
+  local ms = (clock() - t0) * 1000
+  if last then cur[last] = (cur[last] or 0) + (clock() - at) end
+  if not ok then log("ОШИБКА в Tick (профиль): %s", tostring(err)) end
+  for l, v in pairs(cur) do W.t[l] = (W.t[l] or 0) + v end
+  if ms > W.worst then W.worst, W.wt = ms, cur end
+  W.n = W.n + 1
+  if W.n < 600 then return end
+  W.done = true
+  local function top(tab, div)
+    local list = {}
+    for l, v in pairs(tab) do list[#list + 1] = { l, v * 1000 / div } end
+    table.sort(list, function(a, b_) return a[2] > b_[2] end)
+    local out = {}
+    for i = 1, math.min(25, #list) do out[i] = string.format("%d=%.2f", list[i][1], list[i][2]) end
+    return table.concat(out, "; ")
+  end
+  trail("профиль мода, мс на тик по строкам: " .. top(W.t, W.n))
+  trail(string.format("профиль мода, худший тик %.0f мс: %s", W.worst, W.wt and top(W.wt, 1) or "-"))
+end
+S.loopTick = function()
+  local t0 = os.clock()
+  S.profTick()
+  local ms = (os.clock() - t0) * 1000
+  if not S.coop then S.perfS = nil; return end
+  local P = S.perfS or { n = 0, dt = 0, worst = 0, ms = 0, msMax = 0 }
+  S.perfS = P
+  local ok, dt = pcall(function() return UEHelpers.GetGameplayStatics():GetWorldDeltaSeconds(S.pc1) end)
+  if not (ok and type(dt) == "number" and dt > 0) then return end
+  P.n, P.dt, P.ms = P.n + 1, P.dt + dt, P.ms + ms
+  if dt > P.worst then P.worst = dt end
+  if ms > P.msMax then P.msMax = ms end
+  if P.dt >= 10 then
+    local w, h = 0, 0
+    pcall(function() local v = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary"):GetViewportSize(S.pc1); w, h = v.X, v.Y end)
+    trail(string.format("скорость: ~%.0f кадров/с, худший кадр %.0f мс, мод %.2f мс (макс %.1f), экран %s, окно %.0fx%.0f, камера 2: %.2f мс, %.0f раз/с",
+      P.n / P.dt, P.worst * 1000, P.ms / P.n, P.msMax, S.split and "разделён" or "общий", w, h,
+      (S.camN or 0) > 0 and S.camMs / S.camN or 0, (S.camN or 0) / P.dt))
+    S.camMs, S.camN = 0, 0
+    S.perfS = nil
+  end
+end
+S.camLoop = function()
+  if not (S.coop and S.camWant and S.frames - S.camWant <= 4) or S.frozenAt then return end
+  local t0 = os.clock()
+  try("cam2 loop", updateCam2Pose)
+  S.camMs, S.camN = (S.camMs or 0) + (os.clock() - t0) * 1000, (S.camN or 0) + 1
+end
 if LoopInGameThreadWithDelay then
-  LoopInGameThreadWithDelay(16, function() try("Tick", Tick) end)
+  LoopInGameThreadWithDelay(16, S.loopTick)
+  if CFG.cam2_every_frame ~= false then
+    S.camLoopOn = true
+    LoopInGameThreadWithDelay(1, S.camLoop)
+  end
 else
-  LoopAsync(16, function() ExecuteInGameThread(function() try("Tick", Tick) end); return false end)
+  LoopAsync(16, function() ExecuteInGameThread(S.loopTick); return false end)
 end
 
 
@@ -7683,4 +9157,9 @@ local function dumpTree(w, depth, out)
     if okr and valid(root) then dumpTree(root, depth + 1, out) end
   end
 end
-log("v9.15.13 загружен. F9 — меню кооператива")
+log("v9.50.0 загружен. F9 — меню кооператива")
+if S.shGet("LN3Couch_reloaded") == "1" then
+  S.shSet("LN3Couch_reloaded", "")
+  log("мод перезагружен без перезапуска игры")
+  pcall(toast, "Мод перезагружен")
+end
