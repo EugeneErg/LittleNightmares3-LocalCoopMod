@@ -1,2 +1,5 @@
 Win64/ue4ss/Mods/LN3Couch/settings.lua
 Win64/ue4ss/Mods/LN3Couch/native/*.log
+Win64/ue4ss/Mods/LN3Couch/split_state.txt
+Win64/ue4ss/Mods/LN3Couch/two_monitors.txt
+Win64/LN3TwoMonitors/*.log
