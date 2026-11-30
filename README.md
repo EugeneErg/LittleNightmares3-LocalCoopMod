@@ -17,6 +17,10 @@ Little Nightmares III only offers online co-op. LN3Couch lets a second person on
 <img width="1279" height="902" src="https://github.com/user-attachments/assets/86a859ca-f87c-4e8a-a579-5a223a7ed6e1" />
 [![Watch the video](https://github.com/user-attachments/assets/c7888c83-6155-4cb0-be4f-7e82788c3e8e)](https://www.youtube.com/watch?v=JQVYvaia1AY)
 
+**What's new in v9.16.0**, a video overview by [sikkirZ](https://github.com/sikkirZ):
+
+https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf
+
 ---
 
 ## Features
@@ -24,6 +28,7 @@ Little Nightmares III only offers online co-op. LN3Couch lets a second person on
 ### Two real players
 - **Player 2 plays the companion with their own gamepad**, using the game's standard controls. Walk, run, crouch, jump, grab, carry and throw items, push and pull boxes, use the wrench or the bow, climb — everything Player 1 can do.
 - **Boosting each other.** At the places where the game has a boost, hold the grab button (RT on a gamepad; on the keyboard, the game's grab key for Player 1 — left mouse button by default — and Player 2's grab key). Whoever holds it first gives the boost, the other player jumps. Either player can give the boost, and it plays the game's own animations. Hold the trigger for a moment (about half a second); a quick tap does not start a boost. If the hero giving the boost holds something (Low's flashlight, Alone's wrench), it is put away first, as if the button were pressed; take it out again after the boost.
+- **Vibration for Player 2.** Player 2's gamepad vibrates when their hero lands or takes, puts down or throws an item. If the only gamepad belongs to Player 2, the game's own vibration is muted during co-op and restored afterwards.
 - **Enemies hunt both of you.** In the single-player game enemies only catch the player and leave the AI companion alone. With LN3Couch the second hero is a real player, so enemies catch either of you, in normal encounters and in chases.
 
 ### Camera and screen
@@ -33,12 +38,15 @@ Little Nightmares III only offers online co-op. LN3Couch lets a second person on
 - **No black bars.** Each half of the split screen is filled edge to edge.
 - **Room-aware camera for Player 2.** On the split screen, Player 2's camera follows the same per-room rules as the game's camera: set angles, room bounds, smooth transitions.
 - **Look around** with the right stick, each player in their own view.
+- **Two monitors (experimental).** `LN3TwoMonitors\Two monitors.cmd` shows each player's half on their own monitor.
 - **Deaths look right.** When someone is caught, both views fade out together and come back at the checkpoint.
 
 ### Convenience
-- **Set up before you play.** A **Co-op** item in the main menu and in the pause menu (or **F9**). Turn Player 2 on or off at any time.
+- **Set up before you play.** A **Co-op** page in the main menu and in the pause menu (**F9** opens it too). Turn Player 2 on or off at any time.
 - **Just press Continue.** The mod remembers whether you play alone or together. Next time, load your save and Player 2 joins on their own.
-- **Speaks your language.** The mod's menu follows the game's language. Where the game has its own word for something (Back, Reset), the mod uses it.
+- **Speaks your language.** The mod's menu follows the game's language: English, Russian, German, French, Spanish, Italian, Polish, Portuguese, Turkish or Ukrainian (machine translations, corrections welcome). Where the game has its own word for something (Back, Reset), the mod uses it.
+- **Tutorial hints for both players.** The game's tutorial hints show both players' buttons at once, on a shared screen and on each half of a split screen.
+- **PlayStation or Xbox buttons.** Choose which button names the hints use.
 - **Automatic gamepad detection.** Press A on Player 2's controller and the mod finds it.
 - **Keeps going through checkpoints, deaths and level changes.** Co-op pauses while loading and resumes on its own.
 
@@ -83,6 +91,9 @@ Everything is in the **Co-op** menu (main menu, pause menu or **F9**):
 | Gamepad #1 belongs to | Player 1 / Player 2 |
 | Split | Auto (by where the heroes are) / Horizontal / Vertical / Always horizontal / Always vertical |
 | Player 2 buttons | remap Player 2's controls |
+| Hints | both players / as in the game |
+| Gamepad buttons | PlayStation / Xbox |
+| Language | as in the game / any of the mod's languages |
 
 Settings are stored in `ue4ss\Mods\LN3Couch\settings.lua`. The mod creates it the first time you change a setting; defaults come from `Scripts\config.lua`. Updating the mod keeps your settings.
 
@@ -130,6 +141,7 @@ Tested on the Steam version of Little Nightmares III, October 2026. A game updat
 ## Credits
 
 - **LN3Couch** by [EugeneErg](https://github.com/EugeneErg)
+- [sikkirZ](https://github.com/sikkirZ): tutorial hints for both players, vibration and DualSense support, the Co-op page in the pause menu, the mod's translations, Player 2's camera fixes, the two-monitor helper and the v9.16.0 video overview (#45)
 - [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS), MIT license (included in `ue4ss/LICENSE`)
 
 ## Disclaimer
