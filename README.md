@@ -141,6 +141,7 @@ Tested on the Steam version of Little Nightmares III, October 2026. A game updat
 ## Credits
 
 - **LN3Couch** by [EugeneErg](https://github.com/EugeneErg)
+- [paduvi](https://github.com/paduvi): fix for the booster freezing after a boost (#39)
 - [sikkirZ](https://github.com/sikkirZ): tutorial hints for both players, vibration and DualSense support, the Co-op page in the pause menu, the mod's translations, Player 2's camera fixes, the two-monitor helper and the v9.16.0 video overview (#45)
 - [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS), MIT license (included in `ue4ss/LICENSE`)
 

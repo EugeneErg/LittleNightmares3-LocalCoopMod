@@ -136,6 +136,7 @@ LN3Couch — Lua-мод для [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS). Ф
 ## Авторы
 
 - **LN3Couch** — [EugeneErg](https://github.com/EugeneErg)
+- [paduvi](https://github.com/paduvi): исправление зависания подсаживающего после подсадки (#39)
 - [sikkirZ](https://github.com/sikkirZ): подсказки для обоих игроков, вибрация и поддержка DualSense, страница «Кооператив» в меню паузы, переводы мода, исправления камеры второго игрока, помощник для двух мониторов и видеообзор v9.16.0 (#45)
 - [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS), лицензия MIT (файл `ue4ss/LICENSE`)
 
