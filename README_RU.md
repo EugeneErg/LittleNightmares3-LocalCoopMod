@@ -18,9 +18,7 @@
 
 **Что нового в v9.16.0** — видеообзор от [sikkirZ](https://github.com/sikkirZ):
 
-<video src="https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf" controls>
-  <a href="https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf"><img src="docs/media/whats-new-v9.16.0-ru.jpg" alt="Смотреть: что нового в v9.16.0" width="640"></a>
-</video>
+[![Смотреть: что нового в v9.16.0](docs/media/whats-new-v9.16.0-ru.jpg)](https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf)
 
 ---
 
