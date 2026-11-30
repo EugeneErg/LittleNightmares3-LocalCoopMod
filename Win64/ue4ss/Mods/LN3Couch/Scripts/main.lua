@@ -1,4 +1,4 @@
--- LN3Couch v9.50.0 — игра вдвоём на одном ПК для Little Nightmares III
+-- LN3Couch v9.16.0 — игра вдвоём на одном ПК для Little Nightmares III
 -- F9 — меню кооператива (всё включается и настраивается там)
 local UEHelpers = require("UEHelpers")
 
@@ -2044,7 +2044,7 @@ end)
 for k, v in pairs({ ["Игра будет на одного"] = "The game will be single-player", ["Подсказки"] = "Hints",
   ["кнопки обоих игроков"] = "both players' buttons", ["как в игре"] = "as in the game", ["Кнопки геймпада"] = "Gamepad icons",
   ["Откройте меню паузы: пункт «Кооператив»"] = "Open the pause menu: «Co-op»", ["Язык"] = "Language",
-  ["авто (как в игре)"] = "auto (as in the game)", ["Мод перезагружен"] = "Mod reloaded", ["Тест вибрации"] = "Vibration test" }) do S.EN[k] = S.EN[k] or v end
+  ["авто (как в игре)"] = "auto (as in the game)", ["Мод перезагружен"] = "Mod reloaded" }) do S.EN[k] = S.EN[k] or v end
 S.LANG_LIST = { { "auto", "авто (как в игре)" }, { "ru", "Русский" }, { "en", "English" }, { "de", "Deutsch" }, { "fr", "Français" },
   { "es", "Español" }, { "it", "Italiano" }, { "pl", "Polski" }, { "pt", "Português" }, { "tr", "Türkçe" }, { "uk", "Українська" } }
 S.gameLanguage = function()
@@ -8749,51 +8749,6 @@ S.wwMute = function()
     trail("вибрация игры: вернул " .. (set and "On" or "Off") .. (ok and "" or " (не вышло)"))
   end
 end
--- v9.33.0 (разбор): управление после смены ракурса. Игрок держит стик, а герой идёт
--- не туда относительно своей камеры — пишем углы (не чаще раза в 3 с на игрока)
-S.ctlTr = { [1] = { bad = 0, at = -1000 }, [2] = { bad = 0, at = -1000 } }
-S.ctlTrace = function()
-  if not S.coop or S.frames % 6 ~= 2 then return end
-  for i, h in ipairs({ S.p1, S.buddy }) do
-    local t = S.ctlTr[i]
-    if valid(h) then pcall(function()
-      local pc = (i == 2 and S.split and valid(S.pc2)) and S.pc2 or S.pc1
-      local cam = pc.PlayerCameraManager:GetCameraRotation().Yaw
-      -- насколько камера повернулась с прошлой проверки
-      local turn = t.cam and math.abs(((cam - t.cam + 180) % 360) - 180) or 0
-      t.cam = cam
-      if turn > 40 then t.flipAt, t.flip = S.frames, turn end
-      local v = h:GetVelocity()
-      local rx, ry = 0, 0
-      if i == 2 then
-        local f2, r2 = readP2()
-        rx, ry = r2 or 0, f2 or 0
-      else
-        ry = (isDown(S.pc1, "W") and 1 or 0) - (isDown(S.pc1, "S") and 1 or 0)
-        rx = (isDown(S.pc1, "D") and 1 or 0) - (isDown(S.pc1, "A") and 1 or 0)
-      end
-      -- на лестницах, уступах и верёвках направление задаёт не камера
-      local mode = 0; pcall(function() mode = h.CharacterMovement.MovementMode end)
-      if mode ~= 1 then t.bad = 0; return end
-      local spd = math.sqrt(v.X * v.X + v.Y * v.Y)
-      if math.sqrt(rx * rx + ry * ry) < 0.5 or spd < 100 then t.bad = 0; return end
-      local want = cam + math.deg(math.atan(rx, ry))
-      local go = math.deg(math.atan(v.Y, v.X))
-      local diff = ((go - want + 180) % 360) - 180
-      if math.abs(diff) < 60 then t.bad = 0; return end
-      t.bad = t.bad + 1
-      if t.bad < 4 or S.frames - t.at < 180 then return end
-      t.at = S.frames
-      local own = -1; pcall(function() own = (i == 2 and S.pc2 or S.pc1):GetControlRotation().Yaw end)
-      local tgt = "?"; pcall(function() tgt = S.pc1:GetViewTarget():GetClass():GetFName():ToString() end)
-      trail(string.format("управление: игрок %d идёт не туда: ввод (%.2f,%.2f), камера %.0f°, контроллер %.0f°, движение %.0f°, расхождение %.0f°; ракурс сменился %s; экран %s, комната 2 %s, особый план 2 %s",
-        i, rx, ry, cam, own, go, diff,
-        t.flipAt and string.format("%.1f с назад на %.0f°", (S.frames - t.flipAt) / 60, t.flip) or "давно",
-        S.split and "разделён" or "общий",
-        valid(RC.cur) and RC.cur:GetFName():ToString() or "нет", tostring(valid(S.cam2External))))
-    end) end
-  end
-end
 -- v9.20.0: что сейчас на экране — для помощника двух мониторов
 -- (LN3TwoMonitors/LN3Screens): off, split p1first|p2first, shared, menu,
 -- mirror — кооператив включён, но приостановлен (загрузка уровня, ролик)
@@ -8844,7 +8799,6 @@ local function Tick()
   S.frames = S.frames + 1
   try("twoMonTick", S.twoMonTick)
   try("screenTick", S.screenTick)
-  try("ctlTrace", S.ctlTrace)
   try("rumbleTick", S.rumbleTick)
   if S.frames % 10 == 6 then try("wwMute", S.wwMute) end
   do local okR, stop = pcall(S.reloadTick); if okR and stop then return end end
@@ -9046,46 +9000,9 @@ end
 
 -- v9.21.0: замер скорости в кооперативе — раз в ~10 с в trail.txt («скорость: …»):
 -- кадры игры и сколько времени занимает сам мод
--- v9.23.0: один раз за запуск, через ~20 с кооператива, 10 с измеряем, какие строки
--- main.lua занимают время (обращения к игре считаются на строке, где они сделаны)
-S.profTick = function()
-  local W = S.prof
-  if not W then W = { wait = 0, n = 0, t = {}, worst = 0, wt = nil }; S.prof = W end
-  if W.done or not (debug and debug.sethook) then try("Tick", Tick); return end
-  if not S.coop then W.wait = 0; try("Tick", Tick); return end
-  W.wait = W.wait + 1
-  if W.wait < 1200 then try("Tick", Tick); return end
-  local cur, last, at, clock = {}, nil, os.clock(), os.clock
-  debug.sethook(function(_, line)
-    local now_ = clock()
-    if last then cur[last] = (cur[last] or 0) + (now_ - at) end
-    last, at = line, clock()
-  end, "l")
-  local t0 = clock()
-  local ok, err = pcall(Tick)
-  debug.sethook()
-  local ms = (clock() - t0) * 1000
-  if last then cur[last] = (cur[last] or 0) + (clock() - at) end
-  if not ok then log("ОШИБКА в Tick (профиль): %s", tostring(err)) end
-  for l, v in pairs(cur) do W.t[l] = (W.t[l] or 0) + v end
-  if ms > W.worst then W.worst, W.wt = ms, cur end
-  W.n = W.n + 1
-  if W.n < 600 then return end
-  W.done = true
-  local function top(tab, div)
-    local list = {}
-    for l, v in pairs(tab) do list[#list + 1] = { l, v * 1000 / div } end
-    table.sort(list, function(a, b_) return a[2] > b_[2] end)
-    local out = {}
-    for i = 1, math.min(25, #list) do out[i] = string.format("%d=%.2f", list[i][1], list[i][2]) end
-    return table.concat(out, "; ")
-  end
-  trail("профиль мода, мс на тик по строкам: " .. top(W.t, W.n))
-  trail(string.format("профиль мода, худший тик %.0f мс: %s", W.worst, W.wt and top(W.wt, 1) or "-"))
-end
 S.loopTick = function()
   local t0 = os.clock()
-  S.profTick()
+  try("Tick", Tick)
   local ms = (os.clock() - t0) * 1000
   if not S.coop then S.perfS = nil; return end
   local P = S.perfS or { n = 0, dt = 0, worst = 0, ms = 0, msMax = 0 }
@@ -9129,35 +9046,7 @@ RegisterKeyBind(Key.F9, function()
   local t = TICKS; if t - last < 20 then return end; last = t
   ExecuteInGameThread(function() try("toggleMenu", toggleMenu) end)
 end)
--- F7: разведка для пункта в меню паузы — какие окна игры сейчас видны и из чего состоят
-local function wname(w)
-  local ok, c = pcall(function() return w:GetClass():GetFName():ToString() end)
-  local ok2, n = pcall(function() return w:GetFName():ToString() end)
-  return (ok and c or "?") .. " '" .. (ok2 and n or "?") .. "'"
-end
-local function wtext(w)
-  local ok, t = pcall(function() return w:GetText():ToString() end)
-  if ok and t and t ~= "" then return "  «" .. t .. "»" end
-  return ""
-end
-local function dumpTree(w, depth, out)
-  if depth > 9 or #out > 400 then return end
-  out[#out + 1] = string.rep("  ", depth) .. wname(w) .. wtext(w)
-  local okc, n = pcall(function() return w:GetChildrenCount() end)
-  if okc and type(n) == "number" then
-    for i = 0, n - 1 do
-      local okg, ch = pcall(function() return w:GetChildAt(i) end)
-      if okg and valid(ch) then dumpTree(ch, depth + 1, out) end
-    end
-  end
-  -- содержимое вложенного пользовательского виджета
-  local okt, tree = pcall(function() return w.WidgetTree end)
-  if okt and valid(tree) then
-    local okr, root = pcall(function() return tree.RootWidget end)
-    if okr and valid(root) then dumpTree(root, depth + 1, out) end
-  end
-end
-log("v9.50.0 загружен. F9 — меню кооператива")
+log("v9.16.0 загружен. F9 — меню кооператива")
 if S.shGet("LN3Couch_reloaded") == "1" then
   S.shSet("LN3Couch_reloaded", "")
   log("мод перезагружен без перезапуска игры")
