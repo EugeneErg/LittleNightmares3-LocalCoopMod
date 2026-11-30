@@ -16,9 +16,9 @@
 <img width="1279" height="902" src="https://github.com/user-attachments/assets/86a859ca-f87c-4e8a-a579-5a223a7ed6e1" />
 [![Смотреть видео](https://github.com/user-attachments/assets/c7888c83-6155-4cb0-be4f-7e82788c3e8e)](https://www.youtube.com/watch?v=JQVYvaia1AY)
 
-**Что нового в v9.16.0** — видеообзор от [sikkirZ](https://github.com/sikkirZ):
+**Что умеет мод и как его установить** — видео от [sikkirZ](https://github.com/sikkirZ):
 
-[![Смотреть: что нового в v9.16.0](docs/media/whats-new-v9.16.0-ru.jpg)](https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf)
+[![Смотреть: что умеет мод и как его установить](docs/media/video-guide-ru.jpg)](https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf)
 
 ---
 
@@ -137,7 +137,7 @@ LN3Couch — Lua-мод для [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS). Ф
 
 - **LN3Couch** — [EugeneErg](https://github.com/EugeneErg)
 - [paduvi](https://github.com/paduvi): исправление зависания подсаживающего после подсадки (#39)
-- [sikkirZ](https://github.com/sikkirZ): подсказки для обоих игроков, вибрация и поддержка DualSense, страница «Кооператив» в меню паузы, переводы мода, исправления камеры второго игрока, помощник для двух мониторов и видеообзор v9.16.0 (#45)
+- [sikkirZ](https://github.com/sikkirZ): подсказки для обоих игроков, вибрация и поддержка DualSense, страница «Кооператив» в меню паузы, переводы мода, исправления камеры второго игрока, помощник для двух мониторов и видео о моде (#45)
 - [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS), лицензия MIT (файл `ue4ss/LICENSE`)
 
 ## Дисклеймер
