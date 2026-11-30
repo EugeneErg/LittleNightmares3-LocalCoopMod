@@ -19,7 +19,7 @@ Little Nightmares III only offers online co-op. LN3Couch lets a second person on
 
 **What's new in v9.16.0**, a video overview by [sikkirZ](https://github.com/sikkirZ):
 
-![What's new in v9.16.0](https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf)
+<video src="https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf" controls></video>
 
 ---
 
