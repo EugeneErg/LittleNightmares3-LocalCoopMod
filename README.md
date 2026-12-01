@@ -17,7 +17,7 @@ Little Nightmares III only offers online co-op. LN3Couch lets a second person on
 <img width="1279" height="902" src="https://github.com/user-attachments/assets/86a859ca-f87c-4e8a-a579-5a223a7ed6e1" />
 [![Watch the video](https://github.com/user-attachments/assets/c7888c83-6155-4cb0-be4f-7e82788c3e8e)](https://www.youtube.com/watch?v=JQVYvaia1AY)
 
-**What the mod does and how to install it**, a video by [sikkirZ](https://github.com/sikkirZ):
+**What the mod does and how to install it:**
 
 [![Watch: what the mod does and how to install it](docs/media/video-guide-en.jpg)](https://github.com/user-attachments/assets/116d823d-0a6e-4b89-8b9e-24e902a0c7d1)
 

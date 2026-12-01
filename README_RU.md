@@ -16,7 +16,7 @@
 <img width="1279" height="902" src="https://github.com/user-attachments/assets/86a859ca-f87c-4e8a-a579-5a223a7ed6e1" />
 [![Смотреть видео](https://github.com/user-attachments/assets/c7888c83-6155-4cb0-be4f-7e82788c3e8e)](https://www.youtube.com/watch?v=JQVYvaia1AY)
 
-**Что умеет мод и как его установить** — видео от [sikkirZ](https://github.com/sikkirZ):
+**Что умеет мод и как его установить:**
 
 [![Смотреть: что умеет мод и как его установить](docs/media/video-guide-ru.jpg)](https://github.com/user-attachments/assets/945b2cd5-a731-4fec-acd4-76d135d691cf)
 
