@@ -69,7 +69,7 @@ SMG031MP\Binaries\Win64\
 └── ue4ss\            ← from the mod
 ```
 
-4. Start the game. A UE4SS console window opens next to it. This is expected.
+4. Start the game. The main menu now has a **Co-op** item: the mod is working.
 
 **To uninstall,** delete `dwmapi.dll` and the `ue4ss` folder.
 
@@ -125,7 +125,8 @@ Tested on the Steam version of Little Nightmares III, October 2026. A game updat
 
 ## Troubleshooting
 
-- **The game does not start or the UE4SS window does not appear.** Check that `dwmapi.dll` and `ue4ss` are directly inside `Win64`, not in `Win64\Win64`.
+- **The game starts, but the mod does not load** (no `ue4ss\UE4SS.log` after a launch). Check that `dwmapi.dll` and `ue4ss` are directly inside `Win64`, not in `Win64\Win64`.
+- **The game does not start with the mod.** In older versions of the mod, open `ue4ss\UE4SS-settings.ini` and set `GuiConsoleEnabled = 0` and `GraphicsAPI = d3d11`: the UE4SS debug window used OpenGL, which can fail on some PCs.
 - **No Co-op item in the menu.** It appears in the main menu and the pause menu a moment after they open. F9 also works.
 - **The wrong gamepad controls Player 2.** In the Co-op menu, run gamepad detection and press A on Player 2's controller, or switch "Gamepad #1 belongs to".
 - **Something broke.** Please attach `ue4ss\UE4SS.log`, `ue4ss\Mods\LN3Couch\trail.txt`, `trail_prev.txt` (the previous launch) and, after a crash, the newest folder from `%LOCALAPPDATA%\LittleNightmaresIII\Saved\Crashes`.
