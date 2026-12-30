@@ -6695,6 +6695,11 @@ end
 -- мишеням лука, которые видны в его камере, снимаем эту проверку экрана —
 -- дальше цель выбирает сама игра, как обычно. Когда лук убран или экран
 -- общий — возвращаем как было.
+-- v9.16.1: И БРОСОК. Пользователь: «второй не кидает ботинок в кнопку… целится
+-- только если первый рядом». Выбор цели броска (GetCurrentThrowTarget, exe
+-- 0x121AA60) зовёт ту же проверку экрана (0x12EAC50, первый контроллер мира).
+-- Пока у второго игрока в руках предмет, снимаем её у целей броска в его кадре.
+-- Категории целей — биты EKosmosTargetType: лук = бит 0, бросок = бит 1.
 S.bowFix = { set = {}, list = {}, at = -10000 }
 S.bowRestore = function()
   for tc, was in pairs(S.bowFix.set) do
@@ -6705,10 +6710,11 @@ end
 S.bowAimTick = function()
   if S.frames % 3 ~= 0 then return end
   local bf = S.bowFix
-  local active = false
+  local bow, item = false, nil
   if S.split and CFG.bow_p2_screen ~= false and valid(S.cam2) and valid(S.buddy) then
-    if S.frames - bf.at > 120 or not valid(bf.bow) then
-      bf.at = S.frames
+    item = heldItem()
+    if S.frames - bf.at > 120 or (item ~= nil) ~= (bf.held == true) then
+      bf.at, bf.held = S.frames, item ~= nil
       bf.bow = nil
       for _, b in ipairs(FindAllOf("BP_Bow_C") or {}) do
         pcall(function()
@@ -6719,25 +6725,30 @@ S.bowAimTick = function()
         end)
       end
       bf.list = {}
-      if bf.bow then
+      if bf.bow or item then
         for _, tc in ipairs(FindAllOf("KosmosTargetComponent") or {}) do
-          pcall(function() if valid(tc) and (tc.CurrentCategories or 0) % 2 == 1 then bf.list[#bf.list + 1] = tc end end)
+          pcall(function()
+            local cats = valid(tc) and tc.CurrentCategories or 0
+            if cats % 4 ~= 0 then bf.list[#bf.list + 1] = { tc = tc, bow = cats % 2 == 1, throw = cats % 4 >= 2 } end
+          end)
         end
       end
     end
-    pcall(function() active = valid(bf.bow) and (bf.bow.bHidden == false or bf.bow:IsInUse() == true) end)
+    pcall(function() bow = valid(bf.bow) and (bf.bow.bHidden == false or bf.bow:IsInUse() == true) end)
   end
-  if not active then
-    if next(bf.set) then S.bowRestore(); trail("лук игрока 2: проверку экрана у мишеней вернул") end
+  if not bow and not item then
+    if next(bf.set) then S.bowRestore(); trail("прицел игрока 2: проверку экрана у мишеней вернул") end
     return
   end
   local c2l, c2r, c2f = S.cam2:K2_GetActorLocation(), S.cam2:K2_GetActorRotation(), 60
   pcall(function() c2f = S.cam2.CameraComponent.FieldOfView end)
   local added = 0
-  for _, tc in ipairs(bf.list) do
+  for _, e in ipairs(bf.list) do
     pcall(function()
+      local tc = e.tc
       if not valid(tc) then return end
-      local x, y = S.camFrac(c2l, c2r, c2f, tc:K2_GetComponentLocation())
+      local x, y = nil, nil
+      if (bow and e.bow) or (item and e.throw) then x, y = S.camFrac(c2l, c2r, c2f, tc:K2_GetComponentLocation()) end
       local seen = x and math.abs(x) <= 1 and math.abs(y) <= 1
       if seen and bf.set[tc] == nil then
         local was = tc.bShouldCheckForOnScreen
@@ -6747,7 +6758,9 @@ S.bowAimTick = function()
       end
     end)
   end
-  if added > 0 then trail(string.format("лук игрока 2: мишеней в его кадре без проверки экрана игры: +%d", added)) end
+  if added > 0 then
+    trail(string.format("прицел игрока 2 (%s): мишеней в его кадре без проверки экрана игры: +%d", item and "бросок" or "лук", added))
+  end
 end
 local function applyInputReal()
   local _, _, lx, ly, p2jump, grab = readP2()
@@ -9006,7 +9019,7 @@ end
 -- выключил второго игрока — всё как было.
 -- Трогаем ТОЛЬКО то, что у игрока включено. Первый вариант переключал всем и на
 -- запуске игры: на RX 560 (трассировки нет) на 24-й секунде видеодрайвер завис.
--- Трассировка: настройка игры GetKosmosRayTracingQuality (0 — выключена), общий
+-- Трассировка: настройка игры GetKosmosRayTracingQuality (4 — выключена), общий
 -- выключатель движка r.RayTracing.ForceAllRayTracingEffects (-1 — как в
 -- настройках, 0 — всё выключено). Генерация кадров: NVIDIA Streamline.
 S.GFX_RT = "r.RayTracing.ForceAllRayTracingEffects"
@@ -9028,10 +9041,15 @@ S.gfxTick = function()
   if not G.rtBad and (rtOff or G.rt) and rtOff ~= (G.rt == true) then
     local ok, e = pcall(function()
       if rtOff then
-        local q = StaticFindObject("/Script/Engine.Default__GameUserSettings"):GetGameUserSettings():GetKosmosRayTracingQuality()
+        -- EKosmosGraphicsQualityLevel: 0 низкая … 3 ультра, 4 — ВЫКЛЮЧЕНА
+        local us = StaticFindObject("/Script/Engine.Default__GameUserSettings"):GetGameUserSettings()
+        local q, can = us:GetKosmosRayTracingQuality(), us:IsRayTracingAvailable() == true
         if type(q) ~= "number" then error("качество трассировки: " .. tostring(q)) end
-        if q ~= G.q then G.q = q; trail("графика: трассировка лучей в настройках игры — " .. q) end
-        if q == 0 then return end
+        if q ~= G.q then
+          G.q = q
+          trail(string.format("графика: трассировка лучей — видеокарта %s, в настройках игры %s", can and "умеет" or "не умеет", q == 4 and "выключена" or "включена (" .. q .. ")"))
+        end
+        if q == 4 or not can then return end
         local was, now1 = S.gfxRt(pc, 0)
         -- нет такой переменной — движок отвечает 0, поэтому сверяем и прежнее значение
         trail(string.format("графика: трассировка лучей выключена на время игры вдвоём (было %s, стало %s)", tostring(was), tostring(now1)))
