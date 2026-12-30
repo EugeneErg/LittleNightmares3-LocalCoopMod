@@ -1,4 +1,4 @@
--- LN3Couch v9.16.0 — игра вдвоём на одном ПК для Little Nightmares III
+-- LN3Couch v9.16.1 — игра вдвоём на одном ПК для Little Nightmares III
 -- F9 — меню кооператива (всё включается и настраивается там)
 local UEHelpers = require("UEHelpers")
 
@@ -8998,11 +8998,80 @@ local function Tick()
   if valid(S.pc2) then updateCam2() end
 end
 
+-- v9.16.1: ТРАССИРОВКА ЛУЧЕЙ И ГЕНЕРАЦИЯ КАДРОВ НА ВРЕМЯ ИГРЫ ВДВОЁМ.
+-- С двумя видами на экране они роняют игру в видеокарте (отчёты игроков — в
+-- docs/CRASHES_RU.md). Выключаем, когда герои уже в игре (раньше второго вида не
+-- бывает), и держим, пока выбрана игра вдвоём, а не только пока экран разделён:
+-- вылет бывает в сам миг разделения. Настройки игры не трогаем и не сохраняем:
+-- выключил второго игрока — всё как было.
+-- Трогаем ТОЛЬКО то, что у игрока включено. Первый вариант переключал всем и на
+-- запуске игры: на RX 560 (трассировки нет) на 24-й секунде видеодрайвер завис.
+-- Трассировка: настройка игры GetKosmosRayTracingQuality (0 — выключена), общий
+-- выключатель движка r.RayTracing.ForceAllRayTracingEffects (-1 — как в
+-- настройках, 0 — всё выключено). Генерация кадров: NVIDIA Streamline.
+S.GFX_RT = "r.RayTracing.ForceAllRayTracingEffects"
+S.gfxRt = function(pc, want)
+  local k = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+  local was = k:GetConsoleVariableIntValue(S.GFX_RT)
+  k:ExecuteConsoleCommand(pc, S.GFX_RT .. " " .. want, pc)
+  return was, k:GetConsoleVariableIntValue(S.GFX_RT)
+end
+S.gfxTick = function()
+  local G = S.gfx or {}; S.gfx = G
+  local on = S.coopWanted()
+  if not on and not G.rt and not G.fgWas then return end
+  local pc = findPC1()
+  if not valid(pc) then return end
+  if on and not isHero(pc.Pawn) then return end   -- меню, загрузка: оставляем как есть
+  local rtOff = on and CFG.coop_ray_tracing ~= true
+  local fgOff = on and CFG.coop_frame_generation ~= true
+  if not G.rtBad and (rtOff or G.rt) and rtOff ~= (G.rt == true) then
+    local ok, e = pcall(function()
+      if rtOff then
+        local q = StaticFindObject("/Script/Engine.Default__GameUserSettings"):GetGameUserSettings():GetKosmosRayTracingQuality()
+        if type(q) ~= "number" then error("качество трассировки: " .. tostring(q)) end
+        if q ~= G.q then G.q = q; trail("графика: трассировка лучей в настройках игры — " .. q) end
+        if q == 0 then return end
+        local was, now1 = S.gfxRt(pc, 0)
+        -- нет такой переменной — движок отвечает 0, поэтому сверяем и прежнее значение
+        trail(string.format("графика: трассировка лучей выключена на время игры вдвоём (было %s, стало %s)", tostring(was), tostring(now1)))
+        if was ~= -1 or now1 ~= 0 then error("выключатель движка не сработал") end
+        G.rt = true
+      else
+        local was, now1 = S.gfxRt(pc, -1); G.rt = nil
+        trail(string.format("графика: трассировка лучей как в настройках игры (было %s, стало %s)", tostring(was), tostring(now1)))
+      end
+    end)
+    if not ok then G.rtBad = true; trail("графика: трассировка лучей — ошибка " .. tostring(e)) end
+  end
+  if G.fgBad or not (fgOff or G.fgWas) then return end
+  local ok, e = pcall(function()
+    local lib = StaticFindObject("/Script/StreamlineBlueprint.Default__StreamlineLibraryDLSSG")
+    if fgOff then
+      if not G.fgSeen then
+        G.fgSeen = true
+        G.fgHas = lib:IsDLSSGSupported() == true
+        trail("графика: генерация кадров NVIDIA " .. (G.fgHas and "есть" or "на этой видеокарте не работает"))
+      end
+      if not G.fgHas then return end
+      local m = lib:GetDLSSGMode()
+      if m ~= 0 then
+        lib:SetDLSSGMode(0); G.fgWas = m
+        trail(string.format("графика: генерация кадров выключена на время игры вдвоём (было %s, стало %s)", tostring(m), tostring(lib:GetDLSSGMode())))
+      end
+    else
+      lib:SetDLSSGMode(G.fgWas)
+      trail(string.format("графика: генерация кадров возвращена (%s)", tostring(G.fgWas))); G.fgWas = nil
+    end
+  end)
+  if not ok then G.fgBad = true; trail("графика: генерация кадров — ошибка " .. tostring(e)) end
+end
 -- v9.21.0: замер скорости в кооперативе — раз в ~10 с в trail.txt («скорость: …»):
 -- кадры игры и сколько времени занимает сам мод
 S.loopTick = function()
   local t0 = os.clock()
   try("Tick", Tick)
+  if TICKS % 60 == 1 then try("gfxTick", S.gfxTick) end
   local ms = (os.clock() - t0) * 1000
   if not S.coop then S.perfS = nil; return end
   local P = S.perfS or { n = 0, dt = 0, worst = 0, ms = 0, msMax = 0 }
@@ -9046,7 +9115,7 @@ RegisterKeyBind(Key.F9, function()
   local t = TICKS; if t - last < 20 then return end; last = t
   ExecuteInGameThread(function() try("toggleMenu", toggleMenu) end)
 end)
-log("v9.16.0 загружен. F9 — меню кооператива")
+log("v9.16.1 загружен. F9 — меню кооператива")
 if S.shGet("LN3Couch_reloaded") == "1" then
   S.shSet("LN3Couch_reloaded", "")
   log("мод перезагружен без перезапуска игры")
