@@ -9000,52 +9000,67 @@ end
 
 -- v9.16.1: ТРАССИРОВКА ЛУЧЕЙ И ГЕНЕРАЦИЯ КАДРОВ НА ВРЕМЯ ИГРЫ ВДВОЁМ.
 -- С двумя видами на экране они роняют игру в видеокарте (отчёты игроков — в
--- docs/CRASHES_RU.md). Выключаем, пока выбрана игра вдвоём, а не только пока
--- экран разделён: вылет бывает в сам миг разделения. Настройки игры не трогаем
--- и не сохраняем: выключил второго игрока — всё как было.
--- Трассировка: общий выключатель движка r.RayTracing.ForceAllRayTracingEffects
--- (-1 — как в настройках, 0 — всё выключено); сама игра его не меняет.
--- Генерация кадров: функции NVIDIA Streamline; если игра включит её снова
--- (меню настроек), проверка раз в секунду выключит.
+-- docs/CRASHES_RU.md). Выключаем, когда герои уже в игре (раньше второго вида не
+-- бывает), и держим, пока выбрана игра вдвоём, а не только пока экран разделён:
+-- вылет бывает в сам миг разделения. Настройки игры не трогаем и не сохраняем:
+-- выключил второго игрока — всё как было.
+-- Трогаем ТОЛЬКО то, что у игрока включено. Первый вариант переключал всем и на
+-- запуске игры: на RX 560 (трассировки нет) на 24-й секунде видеодрайвер завис.
+-- Трассировка: настройка игры GetKosmosRayTracingQuality (0 — выключена), общий
+-- выключатель движка r.RayTracing.ForceAllRayTracingEffects (-1 — как в
+-- настройках, 0 — всё выключено). Генерация кадров: NVIDIA Streamline.
 S.GFX_RT = "r.RayTracing.ForceAllRayTracingEffects"
+S.gfxRt = function(pc, want)
+  local k = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+  local was = k:GetConsoleVariableIntValue(S.GFX_RT)
+  k:ExecuteConsoleCommand(pc, S.GFX_RT .. " " .. want, pc)
+  return was, k:GetConsoleVariableIntValue(S.GFX_RT)
+end
 S.gfxTick = function()
   local G = S.gfx or {}; S.gfx = G
   local on = S.coopWanted()
+  if not on and not G.rt and not G.fgWas then return end
+  local pc = findPC1()
+  if not valid(pc) then return end
+  if on and not isHero(pc.Pawn) then return end   -- меню, загрузка: оставляем как есть
   local rtOff = on and CFG.coop_ray_tracing ~= true
   local fgOff = on and CFG.coop_frame_generation ~= true
-  if not G.rtBad and rtOff ~= (G.rt == true) then
-    local pc = findPC1()
-    if valid(pc) then
-      local k = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
-      local want = rtOff and 0 or -1
-      local was, now1 = "?", "?"
-      local ok, e = pcall(function()
-        was = k:GetConsoleVariableIntValue(S.GFX_RT)
-        k:ExecuteConsoleCommand(pc, S.GFX_RT .. " " .. want, pc)
-        now1 = k:GetConsoleVariableIntValue(S.GFX_RT)
-      end)
-      G.rt = rtOff
-      -- нет такой переменной — движок отвечает 0, поэтому сверяем и прежнее значение
-      if not ok or now1 ~= want or (rtOff and was ~= -1) then G.rtBad = true end
-      trail(string.format("графика: трассировка лучей %s (было %s, стало %s)%s", rtOff and "выключена на время игры вдвоём" or "как в настройках игры",
-        tostring(was), tostring(now1), G.rtBad and " — НЕ ВЫШЛО " .. tostring(e or "") or ""))
-    end
+  if not G.rtBad and (rtOff or G.rt) and rtOff ~= (G.rt == true) then
+    local ok, e = pcall(function()
+      if rtOff then
+        local q = StaticFindObject("/Script/Engine.Default__GameUserSettings"):GetGameUserSettings():GetKosmosRayTracingQuality()
+        if type(q) ~= "number" then error("качество трассировки: " .. tostring(q)) end
+        if q ~= G.q then G.q = q; trail("графика: трассировка лучей в настройках игры — " .. q) end
+        if q == 0 then return end
+        local was, now1 = S.gfxRt(pc, 0)
+        -- нет такой переменной — движок отвечает 0, поэтому сверяем и прежнее значение
+        trail(string.format("графика: трассировка лучей выключена на время игры вдвоём (было %s, стало %s)", tostring(was), tostring(now1)))
+        if was ~= -1 or now1 ~= 0 then error("выключатель движка не сработал") end
+        G.rt = true
+      else
+        local was, now1 = S.gfxRt(pc, -1); G.rt = nil
+        trail(string.format("графика: трассировка лучей как в настройках игры (было %s, стало %s)", tostring(was), tostring(now1)))
+      end
+    end)
+    if not ok then G.rtBad = true; trail("графика: трассировка лучей — ошибка " .. tostring(e)) end
   end
-  if G.fgBad then return end
-  if G.lib == nil then
-    local o = StaticFindObject("/Script/StreamlineBlueprint.Default__StreamlineLibraryDLSSG"); if valid(o) then G.lib = o end
-    if not G.lib then G.fgBad = true; trail("графика: генерации кадров NVIDIA в игре не нашёл"); return end
-  end
-  if not fgOff and not G.fgWas then return end
+  if G.fgBad or not (fgOff or G.fgWas) then return end
   local ok, e = pcall(function()
+    local lib = StaticFindObject("/Script/StreamlineBlueprint.Default__StreamlineLibraryDLSSG")
     if fgOff then
-      local m = G.lib:GetDLSSGMode()
+      if not G.fgSeen then
+        G.fgSeen = true
+        G.fgHas = lib:IsDLSSGSupported() == true
+        trail("графика: генерация кадров NVIDIA " .. (G.fgHas and "есть" or "на этой видеокарте не работает"))
+      end
+      if not G.fgHas then return end
+      local m = lib:GetDLSSGMode()
       if m ~= 0 then
-        G.lib:SetDLSSGMode(0); G.fgWas = m
-        trail(string.format("графика: генерация кадров выключена на время игры вдвоём (было %s, стало %s)", tostring(m), tostring(G.lib:GetDLSSGMode())))
+        lib:SetDLSSGMode(0); G.fgWas = m
+        trail(string.format("графика: генерация кадров выключена на время игры вдвоём (было %s, стало %s)", tostring(m), tostring(lib:GetDLSSGMode())))
       end
     else
-      G.lib:SetDLSSGMode(G.fgWas)
+      lib:SetDLSSGMode(G.fgWas)
       trail(string.format("графика: генерация кадров возвращена (%s)", tostring(G.fgWas))); G.fgWas = nil
     end
   end)
